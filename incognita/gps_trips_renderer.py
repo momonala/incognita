@@ -39,11 +39,11 @@ METERS_PER_DEGREE = 111_000.0
 MAX_WORKERS_CAP = 8
 CPU_EXTRA_WORKERS = 4
 
-# Shared segmentation/simplification defaults used by all public trip-loading functions.
-DEFAULT_MAX_GAP_SECONDS = 60.0
-DEFAULT_MAX_GAP_METERS = 100.0
-DEFAULT_MIN_POINTS = 10
-DEFAULT_SIMPLIFY_TOLERANCE_M = 5.0
+# The Trace iOS app repeats these, and _segment_trips/_douglas_peucker, in Trace/Models/TodayTrail.swift.
+MAX_GAP_SECONDS = 60.0
+MAX_GAP_METERS = 100.0
+MIN_POINTS_PER_TRIP = 10
+SIMPLIFY_TOLERANCE_M = 5.0
 LATEST_POINT_LOOKBACK_DAYS = 7
 
 GPS_POINT_RADIUS_PX = 8
@@ -248,9 +248,6 @@ def _load_day_points(year: int, month: int, day: int) -> pd.DataFrame:
 
 def _segment_trips(
     gdf: pd.DataFrame,
-    max_gap_seconds: float,
-    max_gap_meters: float,
-    min_points: int,
 ) -> list[pd.DataFrame]:
     """Split a points DataFrame into trip segments based on time/distance gaps."""
     if gdf.empty:
@@ -259,8 +256,8 @@ def _segment_trips(
     gdf = add_speed_to_gdf(gdf)
     gdf["meters"] = gdf["meters"].fillna(0.0)
 
-    time_gap = (gdf["time_diff"] > max_gap_seconds).fillna(False)
-    dist_gap = (gdf["meters"] > max_gap_meters).fillna(False)
+    time_gap = (gdf["time_diff"] > MAX_GAP_SECONDS).fillna(False)
+    dist_gap = (gdf["meters"] > MAX_GAP_METERS).fillna(False)
     is_gap = time_gap | dist_gap
 
     split_indices = list(gdf.index[is_gap])
@@ -271,14 +268,14 @@ def _segment_trips(
         start_pos = segment_starts[i]
         end_pos = segment_starts[i + 1]
         trip_df = gdf.iloc[start_pos:end_pos]
-        if len(trip_df) < min_points:
+        if len(trip_df) < MIN_POINTS_PER_TRIP:
             continue
         trips.append(trip_df)
     logger.debug(f"[_segment_trips] {len(gdf)} raw points into {len(trips)} trips")
     return trips
 
 
-def _douglas_peucker(coords: np.ndarray, tolerance_meters: float) -> tuple[np.ndarray, np.ndarray]:
+def _douglas_peucker(coords: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Douglas–Peucker simplification; returns (simplified_coords, keep_mask).
 
     keep_mask indexes into the original coords so callers can align timestamps.
@@ -287,7 +284,7 @@ def _douglas_peucker(coords: np.ndarray, tolerance_meters: float) -> tuple[np.nd
         keep = np.ones(coords.shape[0], dtype=bool)
         return coords.copy(), keep
 
-    tol_deg = tolerance_meters / METERS_PER_DEGREE
+    tol_deg = SIMPLIFY_TOLERANCE_M / METERS_PER_DEGREE
     keep = np.zeros(coords.shape[0], dtype=bool)
     keep[0] = True
     keep[-1] = True
@@ -318,11 +315,11 @@ def _douglas_peucker(coords: np.ndarray, tolerance_meters: float) -> tuple[np.nd
     return coords[keep], keep
 
 
-def _trip_df_to_points_with_ts(trip_df: pd.DataFrame, simplify_tolerance_m: float) -> list[list[float]]:
+def _trip_df_to_points_with_ts(trip_df: pd.DataFrame) -> list[list[float]]:
     """Convert one segment to simplified path as list of [lon, lat, ts] (ts = unix seconds)."""
     coords = trip_df[["lon", "lat"]].to_numpy(dtype="float64")
     ts = trip_df["timestamp"].map(lambda t: t.timestamp()).to_numpy(dtype="float64")
-    simplified, keep = _douglas_peucker(coords, tolerance_meters=simplify_tolerance_m)
+    simplified, keep = _douglas_peucker(coords)
     if simplified.shape[0] < 2:
         simplified = coords[[0, -1]]
         ts_kept = ts[[0, -1]]
@@ -335,10 +332,6 @@ def _trip_df_to_points_with_ts(trip_df: pd.DataFrame, simplify_tolerance_m: floa
 
 def _gdf_to_simplified_trip_paths(
     gdf: pd.DataFrame,
-    max_gap_seconds: float,
-    max_gap_meters: float,
-    min_points: int,
-    simplify_tolerance_m: float,
     source_label: str,
 ) -> list[list[list[float]]]:
     """Segment a GPS dataframe and simplify each trip path."""
@@ -347,9 +340,6 @@ def _gdf_to_simplified_trip_paths(
 
     segments = _segment_trips(
         gdf,
-        max_gap_seconds=max_gap_seconds,
-        max_gap_meters=max_gap_meters,
-        min_points=min_points,
     )
     if not segments:
         logger.debug("No trips found for %s after segmentation", source_label)
@@ -360,7 +350,7 @@ def _gdf_to_simplified_trip_paths(
     total_points_after = 0
     for trip_df in segments:
         total_points_before += len(trip_df)
-        path = _trip_df_to_points_with_ts(trip_df, simplify_tolerance_m)
+        path = _trip_df_to_points_with_ts(trip_df)
         total_points_after += len(path)
         trips.append(path)
 
@@ -369,7 +359,7 @@ def _gdf_to_simplified_trip_paths(
         reduction_pct = 100.0 * (1.0 - total_points_after / total_points_before)
     logger.debug(
         f"[{source_label}] {len(trips)} trips | points {total_points_before} -> {total_points_after} | "
-        f"{reduction_pct:.1f}% reduction | tolerance={simplify_tolerance_m:.1f}m"
+        f"{reduction_pct:.1f}% reduction | tolerance={SIMPLIFY_TOLERANCE_M:.1f}m"
     )
     return trips
 
@@ -379,10 +369,6 @@ def _gdf_to_simplified_trip_paths(
 def _get_month_trips_cached_impl(
     year: int,
     month: int,
-    max_gap_seconds: float,
-    max_gap_meters: float,
-    min_points: int,
-    simplify_tolerance_m: float,
     month_hash: str,
 ) -> list[list[list[float]]]:
     """Load points, segment into trips, simplify. Each point is [lon, lat, ts] (ts = unix sec)."""
@@ -390,10 +376,6 @@ def _get_month_trips_cached_impl(
     gdf = _load_month_points(year, month)
     return _gdf_to_simplified_trip_paths(
         gdf,
-        max_gap_seconds=max_gap_seconds,
-        max_gap_meters=max_gap_meters,
-        min_points=min_points,
-        simplify_tolerance_m=simplify_tolerance_m,
         source_label=f"_get_month_trips_cached_impl {month_hash[:8]} | {year}-{month:02d}",
     )
 
@@ -418,10 +400,6 @@ def _get_live_month_trips(
     month: int,
     start: datetime,
     end: datetime,
-    max_gap_seconds: float,
-    max_gap_meters: float,
-    min_points: int,
-    simplify_tolerance_m: float,
 ) -> list[list[list[float]]]:
     """Load the live month directly from files, then segment and simplify once."""
     day_frames: list[pd.DataFrame] = []
@@ -450,10 +428,6 @@ def _get_live_month_trips(
     month_df = month_df.sort_values("timestamp").reset_index(drop=True)
     return _gdf_to_simplified_trip_paths(
         month_df,
-        max_gap_seconds=max_gap_seconds,
-        max_gap_meters=max_gap_meters,
-        min_points=min_points,
-        simplify_tolerance_m=simplify_tolerance_m,
         source_label=f"_get_live_month_trips {year}-{month:02d}",
     )
 
@@ -478,10 +452,6 @@ def _truncate_trip_points_to_date_range(
 def get_trip_points_for_date_range(
     start: datetime,
     end: datetime,
-    max_gap_seconds: float = DEFAULT_MAX_GAP_SECONDS,
-    max_gap_meters: float = DEFAULT_MAX_GAP_METERS,
-    min_points: int = DEFAULT_MIN_POINTS,
-    simplify_tolerance_m: float = DEFAULT_SIMPLIFY_TOLERANCE_M,
 ) -> list[list[list[float]]] | None:
     """Return simplified trip paths with timestamps for the requested date range."""
     if start > end:
@@ -498,10 +468,6 @@ def get_trip_points_for_date_range(
                 month=month,
                 start=start,
                 end=end,
-                max_gap_seconds=max_gap_seconds,
-                max_gap_meters=max_gap_meters,
-                min_points=min_points,
-                simplify_tolerance_m=simplify_tolerance_m,
             )
         else:
             month_root = _month_root(year, month)
@@ -513,10 +479,6 @@ def get_trip_points_for_date_range(
             monthly_trips = _get_month_trips_cached_impl(
                 year=year,
                 month=month,
-                max_gap_seconds=max_gap_seconds,
-                max_gap_meters=max_gap_meters,
-                min_points=min_points,
-                simplify_tolerance_m=simplify_tolerance_m,
                 month_hash=month_hash,
             )
         trips.extend(monthly_trips)
@@ -541,10 +503,6 @@ def get_trip_points_for_date_range(
 def get_trips_for_date_range(
     start: datetime,
     end: datetime,
-    max_gap_seconds: float = DEFAULT_MAX_GAP_SECONDS,
-    max_gap_meters: float = DEFAULT_MAX_GAP_METERS,
-    min_points: int = DEFAULT_MIN_POINTS,
-    simplify_tolerance_m: float = DEFAULT_SIMPLIFY_TOLERANCE_M,
 ) -> tuple[list[list[list[float]]] | None, TripDisplayStats]:
     """Load and prepare trip paths for the date range. Does not write any file.
 
@@ -554,10 +512,6 @@ def get_trips_for_date_range(
     trip_points = get_trip_points_for_date_range(
         start=start,
         end=end,
-        max_gap_seconds=max_gap_seconds,
-        max_gap_meters=max_gap_meters,
-        min_points=min_points,
-        simplify_tolerance_m=simplify_tolerance_m,
     )
     if trip_points is None:
         return None, TripDisplayStats(track_points=0, trips_count=0)
@@ -568,23 +522,13 @@ def get_trips_for_date_range(
     return paths_for_map, stats
 
 
-def get_latest_location_snapshot(
-    max_gap_seconds: float = DEFAULT_MAX_GAP_SECONDS,
-    max_gap_meters: float = DEFAULT_MAX_GAP_METERS,
-    min_points: int = DEFAULT_MIN_POINTS,
-    simplify_tolerance_m: float = DEFAULT_SIMPLIFY_TOLERANCE_M,
-) -> LiveLocationSnapshot | None:
+def get_latest_location_snapshot() -> LiveLocationSnapshot | None:
     """Return the most recent GPS fix and that day's simplified trip paths, or None.
 
     Walks backwards up to LATEST_POINT_LOOKBACK_DAYS from today. Returns the last
     recorded point of the first non-empty day found, together with all trip paths
     for that same day (so the day is loaded exactly once).
 
-    Args:
-        max_gap_seconds: Time gap (s) that splits a continuous segment into two trips.
-        max_gap_meters: Distance gap (m) that splits a continuous segment into two trips.
-        min_points: Minimum number of raw points for a segment to be kept as a trip.
-        simplify_tolerance_m: Douglas–Peucker tolerance in metres for path simplification.
 
     Returns:
         LiveLocationSnapshot with lat, lon, UTC timestamp, and day paths; or None.
@@ -609,10 +553,6 @@ def get_latest_location_snapshot(
         )
         trip_paths_with_ts = _gdf_to_simplified_trip_paths(
             df,
-            max_gap_seconds=max_gap_seconds,
-            max_gap_meters=max_gap_meters,
-            min_points=min_points,
-            simplify_tolerance_m=simplify_tolerance_m,
             source_label=f"live {date.year}-{date.month:02d}-{date.day:02d}",
         )
         return LiveLocationSnapshot(
@@ -647,16 +587,13 @@ def render_trips_to_file(
 
 if __name__ == "__main__":
     configure_logging()
-    resolution_meters = 4
     start_date = datetime(2021, 10, 1)
     end_date = datetime.today()
-    filename = f"douglas_peucker-{start_date.year}{start_date.month:02d}-{end_date.year}{end_date.month:02d}-{resolution_meters}.html"
-    gps_map_filename = Path("tmp", filename)
-    paths, stats = get_trips_for_date_range(
-        start_date,
-        end_date,
-        simplify_tolerance_m=resolution_meters,
+    filename = (
+        f"douglas_peucker-{start_date.year}{start_date.month:02d}-{end_date.year}{end_date.month:02d}.html"
     )
+    gps_map_filename = Path("tmp", filename)
+    paths, stats = get_trips_for_date_range(start_date, end_date)
     if paths is not None:
         render_trips_to_file(paths, gps_map_filename, DEFAULT_MAP_BOX)
         subprocess.run(["open", str(gps_map_filename)], check=True)

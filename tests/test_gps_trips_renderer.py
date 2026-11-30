@@ -57,10 +57,6 @@ def test_get_live_month_trips_loads_day_points_without_cache(monkeypatch, tmp_pa
 
     def fake_gdf_to_simplified_trip_paths(
         gdf: pd.DataFrame,
-        max_gap_seconds: float,
-        max_gap_meters: float,
-        min_points: int,
-        simplify_tolerance_m: float,
         source_label: str,
     ) -> list[list[list[float]]]:
         assert list(gdf["timestamp"]) == [
@@ -84,10 +80,6 @@ def test_get_live_month_trips_loads_day_points_without_cache(monkeypatch, tmp_pa
         month=2,
         start=datetime(2024, 2, 9, tzinfo=UTC),
         end=datetime(2024, 2, 10, tzinfo=UTC),
-        max_gap_seconds=60.0,
-        max_gap_meters=100.0,
-        min_points=10,
-        simplify_tolerance_m=5.0,
     )
 
     assert result == [[[1.0, 2.0, 100.0], [3.0, 4.0, 200.0]]]
