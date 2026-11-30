@@ -11,7 +11,6 @@ dependencies = [
     "airportsdata",
     "flask>=3.0.0,<4.0.0",
     "geopandas>=1.0.0,<2.0.0",
-    "joblib>=1.0.0,<2.0.0",
     "numpy>=2.0.0,<3.0.0",
     "opencv-python>=5.0.0.93",
     "pandas>=2.3.3,<3.0.0",

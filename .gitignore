@@ -43,12 +43,10 @@ build/
 .envrc
 
 # Cache and temporary files
-.cache/
 tmp/
 temp/
 *.session
 dump.rdb
-joblib_cache/
 
 # Coverage and testing
 .coverage

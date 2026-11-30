@@ -1,139 +1,83 @@
+import os
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
 
-import pandas as pd
+import pytest
 
 from incognita.data_models import TripDisplayStats
-from incognita.gps_trips_renderer import _compute_month_dir_hash
-from incognita.gps_trips_renderer import _get_live_month_trips
+from incognita.gps_trips_renderer import day_folder_key
 from incognita.gps_trips_renderer import get_trip_points_for_date_range
 from incognita.gps_trips_renderer import get_trips_for_date_range
 
 
-def test_get_trip_points_for_date_range_filters_to_requested_window(monkeypatch):
+@pytest.fixture
+def raw_root(monkeypatch, tmp_path: Path) -> Path:
+    root = tmp_path / "raw"
+    monkeypatch.setattr("incognita.gps_trips_renderer.RAW_DATA_ROOT", root)
+    monkeypatch.setattr("incognita.gps_trips_renderer.TRIP_CACHE_DB", str(tmp_path / "trip_cache.db"))
+    return root
+
+
+def _add_raw_file(raw_root: Path, relative: str) -> None:
+    path = raw_root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"")
+
+
+@pytest.fixture
+def computed_days(monkeypatch) -> list[str]:
+    calls: list[str] = []
+
+    def fake_compute_day_trips(day_root: Path, day_label: str) -> list[list[list[float]]]:
+        calls.append(day_label)
+        midday = datetime.fromisoformat(f"{day_label}T12:00:00+00:00").timestamp()
+        return [[[1.0, 2.0, midday], [3.0, 4.0, midday + 60]]]
+
+    monkeypatch.setattr("incognita.gps_trips_renderer.compute_day_trips", fake_compute_day_trips)
+    return calls
+
+
+def test_day_folder_key_tracks_file_names_not_modification_times(tmp_path: Path):
+    """A synced copy keeps its cache rows valid; a new file invalidates them."""
+    first = tmp_path / "12" / "20240209-120000-aaaaaaa.geojson.gz"
+    first.parent.mkdir(parents=True)
+    first.write_bytes(b"")
+    original_key = day_folder_key(tmp_path)
+
+    os.utime(first, (0, 0))
+    assert day_folder_key(tmp_path) == original_key
+
+    (tmp_path / "12" / "20240209-120100-bbbbbbb.geojson.gz").write_bytes(b"")
+    assert day_folder_key(tmp_path) != original_key
+
+
+def test_days_are_computed_once_until_their_folder_changes(raw_root: Path, computed_days: list[str]):
+    """Serve unchanged days from the cache and recompute only the day that received a new file."""
+    _add_raw_file(raw_root, "2024/02/09/12/20240209-120000-aaaaaaa.geojson.gz")
+    _add_raw_file(raw_root, "2024/02/10/12/20240210-120000-bbbbbbb.geojson.gz")
+    start = datetime(2024, 2, 9, tzinfo=UTC)
+    end = datetime(2024, 2, 11, tzinfo=UTC)
+
+    first = get_trip_points_for_date_range(start, end)
+    second = get_trip_points_for_date_range(start, end)
+    _add_raw_file(raw_root, "2024/02/10/13/20240210-130000-ccccccc.geojson.gz")
+    get_trip_points_for_date_range(start, end)
+
+    assert first == second
+    assert len(first) == 2
+    assert computed_days == ["2024-02-09", "2024-02-10", "2024-02-10"]
+
+
+def test_get_trip_points_for_date_range_filters_to_requested_window(raw_root: Path, computed_days: list[str]):
     """Return only simplified vertices that fall within the requested time window."""
-    start = datetime(2024, 1, 10, 12, 0, tzinfo=UTC)
-    end = datetime(2024, 1, 10, 13, 0, tzinfo=UTC)
+    _add_raw_file(raw_root, "2024/01/10/12/20240110-120000-aaaaaaa.geojson.gz")
+    midday = datetime(2024, 1, 10, 12, tzinfo=UTC)
 
-    monkeypatch.setattr("incognita.gps_trips_renderer._month_range", lambda *_: [(2024, 1)])
-    monkeypatch.setattr(
-        "incognita.gps_trips_renderer._get_live_month_trips",
-        lambda **_: [
-            [
-                [1.0, 2.0, start.timestamp() - 1],
-                [3.0, 4.0, start.timestamp() + 1],
-                [5.0, 6.0, end.timestamp() - 1],
-                [7.0, 8.0, end.timestamp() + 1],
-            ],
-            [[9.0, 10.0, start.timestamp() + 1]],
-        ],
-    )
-
-    result = get_trip_points_for_date_range(start, end)
-
-    assert result == [[[3.0, 4.0, start.timestamp() + 1], [5.0, 6.0, end.timestamp() - 1]]]
-
-
-def test_get_live_month_trips_loads_day_points_without_cache(monkeypatch, tmp_path: Path):
-    """Load current-month points directly from files before segmenting once."""
-    day_one_root = tmp_path / "2024" / "02" / "09"
-    day_two_root = tmp_path / "2024" / "02" / "10"
-    day_one_root.mkdir(parents=True)
-    day_two_root.mkdir(parents=True)
-
-    monkeypatch.setattr("incognita.gps_trips_renderer._days_in_range_for_month", lambda *_: [9, 10])
-    monkeypatch.setattr(
-        "incognita.gps_trips_renderer._day_root",
-        lambda year, month, day: day_one_root if day == 9 else day_two_root,
-    )
-    load_calls: list[tuple[int, int, int]] = []
-
-    def fake_load_day_points(year: int, month: int, day: int) -> pd.DataFrame:
-        load_calls.append((year, month, day))
-        if day == 9:
-            return pd.DataFrame([{"timestamp": pd.Timestamp("2024-02-09T23:00:00Z"), "lon": 1.0, "lat": 2.0}])
-        return pd.DataFrame([{"timestamp": pd.Timestamp("2024-02-10T01:00:00Z"), "lon": 3.0, "lat": 4.0}])
-
-    def fake_gdf_to_simplified_trip_paths(
-        gdf: pd.DataFrame,
-        source_label: str,
-    ) -> list[list[list[float]]]:
-        assert list(gdf["timestamp"]) == [
-            pd.Timestamp("2024-02-09T23:00:00Z"),
-            pd.Timestamp("2024-02-10T01:00:00Z"),
-        ]
-        assert source_label == "_get_live_month_trips 2024-02"
-        return [[[1.0, 2.0, 100.0], [3.0, 4.0, 200.0]]]
-
-    monkeypatch.setattr(
-        "incognita.gps_trips_renderer._load_day_points",
-        fake_load_day_points,
-    )
-    monkeypatch.setattr(
-        "incognita.gps_trips_renderer._gdf_to_simplified_trip_paths",
-        fake_gdf_to_simplified_trip_paths,
-    )
-
-    result = _get_live_month_trips(
-        year=2024,
-        month=2,
-        start=datetime(2024, 2, 9, tzinfo=UTC),
-        end=datetime(2024, 2, 10, tzinfo=UTC),
-    )
-
-    assert result == [[[1.0, 2.0, 100.0], [3.0, 4.0, 200.0]]]
-    assert load_calls == [(2024, 2, 9), (2024, 2, 10)]
-
-
-def test_month_cache_hash_changes_when_file_added_under_existing_hour(tmp_path: Path):
-    """Invalidate cached completed-month loads when a nested GeoJSON file is added."""
-    hour_root = tmp_path / "2024" / "02" / "09" / "12"
-    hour_root.mkdir(parents=True)
-    (hour_root / "first.geojson.gz").write_text("{}", encoding="utf-8")
-    first_hash = _compute_month_dir_hash(tmp_path / "2024" / "02")
-
-    (hour_root / "second.geojson.gz").write_text("{}", encoding="utf-8")
-    second_hash = _compute_month_dir_hash(tmp_path / "2024" / "02")
-
-    assert second_hash != first_hash
-
-
-def test_get_trip_points_for_date_range_uses_month_cache_for_previous_months(monkeypatch, tmp_path: Path):
-    """Keep month-level caching for months before the live month."""
-    start = datetime(2024, 1, 1, tzinfo=UTC)
-    end = datetime(2024, 2, 10, tzinfo=UTC)
-    january_root = tmp_path / "2024" / "01"
-    january_root.mkdir(parents=True)
-    month_calls: list[tuple[int, int]] = []
-
-    monkeypatch.setattr("incognita.gps_trips_renderer._month_range", lambda *_: [(2024, 1), (2024, 2)])
-    monkeypatch.setattr(
-        "incognita.gps_trips_renderer._month_root",
-        lambda year, month: january_root if month == 1 else tmp_path / "2024" / "02",
-    )
-    monkeypatch.setattr("incognita.gps_trips_renderer._compute_month_dir_hash", lambda *_: "monthhash")
-
-    def fake_get_month_trips_cached_impl(**kwargs) -> list[list[list[float]]]:
-        month_calls.append((kwargs["year"], kwargs["month"]))
-        return [[[1.0, 2.0, start.timestamp() + 10], [3.0, 4.0, start.timestamp() + 20]]]
-
-    monkeypatch.setattr(
-        "incognita.gps_trips_renderer._get_month_trips_cached_impl",
-        fake_get_month_trips_cached_impl,
-    )
-    monkeypatch.setattr(
-        "incognita.gps_trips_renderer._get_live_month_trips",
-        lambda **_: [[[5.0, 6.0, end.timestamp() - 20], [7.0, 8.0, end.timestamp() - 10]]],
-    )
-
-    result = get_trip_points_for_date_range(start, end)
-
-    assert month_calls == [(2024, 1)]
-    assert result == [
-        [[1.0, 2.0, start.timestamp() + 10], [3.0, 4.0, start.timestamp() + 20]],
-        [[5.0, 6.0, end.timestamp() - 20], [7.0, 8.0, end.timestamp() - 10]],
+    assert get_trip_points_for_date_range(midday, datetime(2024, 1, 10, 13, tzinfo=UTC)) == [
+        [[1.0, 2.0, midday.timestamp()], [3.0, 4.0, midday.timestamp() + 60]]
     ]
+    assert get_trip_points_for_date_range(midday, datetime(2024, 1, 10, 12, 0, 30, tzinfo=UTC)) is None
 
 
 def test_get_trips_for_date_range_strips_timestamps(monkeypatch):

@@ -185,8 +185,9 @@ All endpoints except `/`, `/status` and `/observability` need the `Authorization
 
 ### `/coordinates`
 
-Query params:
-- `lookback_hours` - Number of hours to look back (default: 24)
+Query params (pass at most one; neither means the last 24 hours):
+- `date` - `YYYY-MM-DD` or `today`; one local calendar day
+- `lookback_hours` - Number of hours to look back
 
 Response:
 ```json
@@ -351,6 +352,22 @@ This script:
 - Creates timestamp index
 - Runs VACUUM to optimize database
 
+### Trip cache
+
+`/coordinates` and the dashboard map read trip paths from `data/trip_cache.db`: one row per UTC day folder, holding that day's trips after segmentation and Douglas-Peucker simplification. Each row stores a fingerprint of the day folder's sorted filenames. `/dump` never rewrites an existing raw file, so a new file changes the fingerprint and the day is recomputed on its next read. A script that rewrites a raw file in place under the same name must delete that day's row. Today is no special case: it recomputes whenever a new minute file has arrived.
+
+Trips are cut at UTC midnight, because each day is segmented on its own.
+
+A cold cache fills lazily, about 1-2 s per day on the Pi. To fill all of history at once, run the backfill on a faster machine against an up-to-date copy of the raw data, then copy the file to the Pi before the first deploy that reads it (once the Pi has its own `trip_cache.db`, stop the services before replacing it):
+
+```bash
+rsync -a --delete --exclude .git pi-cloud:/home/mnalavadi/incognita/incognita_raw_data/ ../incognita_raw_data/
+uv run python -m incognita.scripts.backfill_trip_cache
+rsync -a data/trip_cache.db pi-cloud:/home/mnalavadi/incognita/data/
+```
+
+The backfill only recomputes days whose fingerprint is missing or changed, so re-running it is cheap.
+
 ## Storage
 
 | Path | Purpose |
@@ -359,7 +376,7 @@ This script:
 | `r2:incognita/raw/` | Hourly per-file mirror of the raw tree |
 | `r2:incognita/raw_data/` | Frozen per-day archives of the raw tree from before the mirror (plain `.geojson`) |
 | `data/geo_data.db` | SQLite database with all location data (tracked via Git LFS) |
-| `.cache/` | Joblib function cache (not version controlled) |
+| `data/trip_cache.db` | Segmented, simplified trip paths per UTC day (see [Trip cache](#trip-cache)) |
 
 ## Background Jobs
 
@@ -379,7 +396,7 @@ Both Flask servers report metrics to [spyglass](https://github.com/momonala/spyg
 
 | Metric | Where | What it tracks |
 |--------|-------|----------------|
-| `<func>.duration_ms`, `<func>.mem_delta_mb` | `incognita.observability.timed` | Wall time and RSS memory delta for expensive functions (`gps_df_to_deck_map`, `_get_month_trips_cached_impl`, `get_trip_points_for_date_range`, `get_trips_for_date_range`) |
+| `<func>.duration_ms`, `<func>.mem_delta_mb` | `incognita.observability.timed` | Wall time and RSS memory delta for expensive functions (`gps_df_to_deck_map`, `get_trip_points_for_date_range`, `get_trips_for_date_range`) |
 | `update_db.success` / `update_db.error` (tagged `kind`) | `database.update_db` | GPS ingest-to-SQLite success rate, both live `/dump` writes and bulk `refresh-db` runs |
 | `dump.files_received`, `dump.locations_count`, `dump.wrote_file`, `dump.duplicate_skipped` | `data_api.dump` | Count of GeoJSON files received from Overland and whether each was new or a duplicate |
 | `ios_dump.batches_received`, `ios_dump.validation_error` | `data_api.ios_dump` | Count of HealthKit batches received and schema-validation failures |

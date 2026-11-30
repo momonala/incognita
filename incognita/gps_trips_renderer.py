@@ -1,14 +1,16 @@
 import hashlib
+import json
 import logging
 import os
+import sqlite3
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC
+from datetime import date
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
 
-import joblib
 import numpy as np
 import pandas as pd
 import pydeck as pdk
@@ -19,6 +21,7 @@ from incognita.data_models import LiveLocationSnapshot
 from incognita.data_models import MapBackend
 from incognita.data_models import TripDisplayStats
 from incognita.database import RAW_DATA_ROOT
+from incognita.database import connect
 from incognita.database import extract_properties_from_geojson
 from incognita.database import find_geojson_files
 from incognita.database import read_geojson_file
@@ -49,7 +52,8 @@ LATEST_POINT_LOOKBACK_DAYS = 7
 GPS_POINT_RADIUS_PX = 8
 GPS_POINT_OPACITY = 180
 
-memory = joblib.Memory(location=Path(".cache"), verbose=0)
+TRIP_CACHE_DB = "data/trip_cache.db"
+_TRIP_CACHE_TABLE = "day_trips"
 
 
 @timed
@@ -119,81 +123,8 @@ def gps_df_to_deck_map(
     return deck, points_count, size_mb
 
 
-def _month_root(year: int, month: int) -> Path:
-    return RAW_DATA_ROOT / f"{year:04d}" / f"{month:02d}"
-
-
 def _day_root(year: int, month: int, day: int) -> Path:
-    return _month_root(year, month) / f"{day:02d}"
-
-
-def _month_range(start: datetime, end: datetime) -> list[tuple[int, int]]:
-    """Return (year, month) pairs from start through end inclusive."""
-    months: list[tuple[int, int]] = []
-    year, month = start.year, start.month
-    end_year, end_month = end.year, end.month
-    while (year, month) <= (end_year, end_month):
-        months.append((year, month))
-        if month == 12:
-            year += 1
-            month = 1
-        else:
-            month += 1
-    return months
-
-
-def _compute_geojson_tree_hash(root: Path) -> str:
-    """Hash recursive GeoJSON file metadata for cache invalidation."""
-    hasher = hashlib.sha256()
-    for path in find_geojson_files(root):
-        stat = path.stat()
-        hasher.update(path.relative_to(root).as_posix().encode("utf-8"))
-        hasher.update(b"\0")
-        hasher.update(str(stat.st_size).encode("utf-8"))
-        hasher.update(b"\0")
-        hasher.update(str(stat.st_mtime_ns).encode("utf-8"))
-        hasher.update(b"\0")
-    return hasher.hexdigest()
-
-
-def _log_cache_key_diagnostics(scope_label: str, root: Path, cache_hash: str) -> None:
-    """Log the directory metadata used for cache invalidation plus recursive file visibility."""
-    if not logger.isEnabledFor(logging.DEBUG):
-        return
-
-    stat = root.stat()
-    geojson_file_count = len(find_geojson_files(root))
-    logger.debug(
-        "[coordinates-cache] lookup %s root=%s hash=%s dir_size=%s dir_mtime_ns=%s geojson_files=%s",
-        scope_label,
-        root,
-        cache_hash[:12],
-        stat.st_size,
-        stat.st_mtime_ns,
-        geojson_file_count,
-    )
-
-
-def _log_points_loaded(scope_label: str, df: pd.DataFrame) -> None:
-    """Log loaded point bounds without exposing raw coordinates."""
-    if not logger.isEnabledFor(logging.DEBUG):
-        return
-
-    if df.empty:
-        logger.debug("[coordinates-cache] result %s rows=0", scope_label)
-        return
-
-    logger.debug(
-        "[coordinates-cache] result %s rows=%s first_ts=%s last_ts=%s",
-        scope_label,
-        len(df),
-        df["timestamp"].iloc[0],
-        df["timestamp"].iloc[-1],
-    )
-
-
-def _compute_month_dir_hash(month_root: Path) -> str:
-    return _compute_geojson_tree_hash(month_root)
+    return RAW_DATA_ROOT / f"{year:04d}" / f"{month:02d}" / f"{day:02d}"
 
 
 def _load_one_geojson(path: Path) -> pd.DataFrame:
@@ -234,11 +165,6 @@ def _load_points_from_root(root: Path, scope_label: str) -> pd.DataFrame:
     df["timestamp"] = pd.to_datetime(df["timestamp"], format=TIMESTAMP_FMT, utc=True, errors="raise")
     df = df.sort_values("timestamp").reset_index(drop=True)
     return df
-
-
-def _load_month_points(year: int, month: int) -> pd.DataFrame:
-    """Load all raw GPS points for the given year and month from incognita_raw_data/."""
-    return _load_points_from_root(_month_root(year, month), f"{year:04d}-{month:02d}")
 
 
 def _load_day_points(year: int, month: int, day: int) -> pd.DataFrame:
@@ -364,74 +290,6 @@ def _gdf_to_simplified_trip_paths(
     return trips
 
 
-@timed
-@memory.cache
-def _get_month_trips_cached_impl(
-    year: int,
-    month: int,
-    month_hash: str,
-) -> list[list[list[float]]]:
-    """Load points, segment into trips, simplify. Each point is [lon, lat, ts] (ts = unix sec)."""
-    logger.debug("[coordinates-cache] CACHE MISS month %04d-%02d hash=%s", year, month, month_hash[:12])
-    gdf = _load_month_points(year, month)
-    return _gdf_to_simplified_trip_paths(
-        gdf,
-        source_label=f"_get_month_trips_cached_impl {month_hash[:8]} | {year}-{month:02d}",
-    )
-
-
-def _days_in_range_for_month(year: int, month: int, start: datetime, end: datetime) -> list[int]:
-    """Return day numbers in the month that overlap the requested range."""
-    month_start = datetime(year, month, 1, tzinfo=start.tzinfo)
-    if month == 12:
-        next_month_start = datetime(year + 1, 1, 1, tzinfo=end.tzinfo)
-    else:
-        next_month_start = datetime(year, month + 1, 1, tzinfo=end.tzinfo)
-    month_end = next_month_start - timedelta(days=1)
-    first_day = max(start.date(), month_start.date())
-    last_day = min(end.date(), month_end.date())
-    if first_day > last_day:
-        return []
-    return list(range(first_day.day, last_day.day + 1))
-
-
-def _get_live_month_trips(
-    year: int,
-    month: int,
-    start: datetime,
-    end: datetime,
-) -> list[list[list[float]]]:
-    """Load the live month directly from files, then segment and simplify once."""
-    day_frames: list[pd.DataFrame] = []
-    for day in _days_in_range_for_month(year, month, start, end):
-        day_root = _day_root(year, month, day)
-        if not day_root.exists():
-            logger.debug(
-                "No incognita_raw_data directory for %04d-%02d-%02d (%s)",
-                year,
-                month,
-                day,
-                day_root,
-            )
-            continue
-        scope_label = f"day {year:04d}-{month:02d}-{day:02d}"
-        logger.debug("[coordinates-cache] BYPASS live %s root=%s", scope_label, day_root)
-        day_df = _load_day_points(year, month, day)
-        _log_points_loaded(scope_label, day_df)
-        if not day_df.empty:
-            day_frames.append(day_df)
-
-    if not day_frames:
-        return []
-
-    month_df = pd.concat(day_frames, ignore_index=True)
-    month_df = month_df.sort_values("timestamp").reset_index(drop=True)
-    return _gdf_to_simplified_trip_paths(
-        month_df,
-        source_label=f"_get_live_month_trips {year}-{month:02d}",
-    )
-
-
 def _truncate_trip_points_to_date_range(
     trips_with_ts: list[list[list[float]]],
     start: datetime,
@@ -448,40 +306,97 @@ def _truncate_trip_points_to_date_range(
     return out
 
 
+def day_folder_key(day_root: Path) -> str:
+    """Fingerprint of a day folder's contents.
+
+    Relies on `/dump` never rewriting an existing raw file under the same name: a file rewritten in
+    place leaves its day stale. The key is identical on any machine holding the same files.
+    """
+    names = "\n".join(
+        sorted(
+            f"{hour.name}/{name}"
+            for hour in os.scandir(day_root)
+            if hour.is_dir()
+            for name in os.listdir(hour.path)
+            if name.endswith(".geojson.gz")
+        )
+    )
+    return hashlib.sha256(names.encode("utf-8")).hexdigest()
+
+
+def compute_day_trips(day_root: Path, day_label: str) -> list[list[list[float]]]:
+    """Segment and simplify one UTC day folder. Each point is [lon, lat, ts] (ts = unix sec)."""
+    return _gdf_to_simplified_trip_paths(_load_points_from_root(day_root, day_label), source_label=day_label)
+
+
+def ensure_trip_cache_table(conn: sqlite3.Connection) -> None:
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS {_TRIP_CACHE_TABLE} (
+            day TEXT PRIMARY KEY,
+            folder_key TEXT NOT NULL,
+            trips TEXT NOT NULL
+        )
+    """)
+
+
+def read_cached_day_trips(
+    conn: sqlite3.Connection, day_label: str, folder_key: str
+) -> list[list[list[float]]] | None:
+    row = conn.execute(
+        f"SELECT trips FROM {_TRIP_CACHE_TABLE} WHERE day = ? AND folder_key = ?",
+        (day_label, folder_key),
+    ).fetchone()
+    return None if row is None else json.loads(row[0])
+
+
+def store_day_trips(
+    conn: sqlite3.Connection, day_label: str, folder_key: str, trips: list[list[list[float]]]
+) -> None:
+    conn.execute(
+        f"INSERT OR REPLACE INTO {_TRIP_CACHE_TABLE} (day, folder_key, trips) VALUES (?, ?, ?)",
+        (day_label, folder_key, json.dumps(trips, separators=(",", ":"))),
+    )
+
+
+def _load_or_compute_day_trips(conn: sqlite3.Connection, day: date) -> list[list[list[float]]]:
+    day_root = _day_root(day.year, day.month, day.day)
+    if not day_root.exists():
+        return []
+    day_label = day.isoformat()
+    folder_key = day_folder_key(day_root)
+    cached = read_cached_day_trips(conn, day_label, folder_key)
+    if cached is not None:
+        return cached
+    trips = compute_day_trips(day_root, day_label)
+    store_day_trips(conn, day_label, folder_key, trips)
+    conn.commit()
+    return trips
+
+
+def _utc_days(start: datetime, end: datetime) -> list[date]:
+    """Every UTC calendar day touched by [start, end]; raw data folders are partitioned by UTC day."""
+    first = start.astimezone(UTC).date()
+    last = end.astimezone(UTC).date()
+    return [first + timedelta(days=offset) for offset in range((last - first).days + 1)]
+
+
 @timed
 def get_trip_points_for_date_range(
     start: datetime,
     end: datetime,
 ) -> list[list[list[float]]] | None:
-    """Return simplified trip paths with timestamps for the requested date range."""
+    """Return simplified trip paths with timestamps for the requested date range.
+
+    Trips are cut at UTC midnight, since each UTC day is segmented and cached on its own.
+    """
     if start > end:
         raise ValueError("start must be <= end")
 
     trips: list[list[list[float]]] = []
-    months = _month_range(start, end)
-    live_month = (end.year, end.month)
-
-    for year, month in months:
-        if (year, month) == live_month:
-            monthly_trips = _get_live_month_trips(
-                year=year,
-                month=month,
-                start=start,
-                end=end,
-            )
-        else:
-            month_root = _month_root(year, month)
-            if not month_root.exists():
-                logger.debug("No incognita_raw_data directory for %04d-%02d (%s)", year, month, month_root)
-                continue
-            month_hash = _compute_month_dir_hash(month_root)
-            _log_cache_key_diagnostics(f"month {year:04d}-{month:02d}", month_root, month_hash)
-            monthly_trips = _get_month_trips_cached_impl(
-                year=year,
-                month=month,
-                month_hash=month_hash,
-            )
-        trips.extend(monthly_trips)
+    with connect(TRIP_CACHE_DB) as conn:
+        ensure_trip_cache_table(conn)
+        for day in _utc_days(start, end):
+            trips.extend(_load_or_compute_day_trips(conn, day))
 
     if not trips:
         logger.debug("No trips to render between %s and %s", start.isoformat(), end.isoformat())
