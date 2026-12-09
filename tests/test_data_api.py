@@ -346,6 +346,39 @@ def test_dump_stores_payload_as_a_single_gzipped_file(monkeypatch, tmp_path):
     assert json.loads(gzip.decompress(written.read_bytes())) == _dump_payload()
 
 
+def test_dump_files_each_point_under_its_own_utc_minute(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("incognita.data_api.update_db", lambda filename: None)
+
+    def point(ts):
+        return {"geometry": {"coordinates": [13.4, 52.5]}, "properties": {"timestamp": ts}}
+
+    payload = {
+        "locations": [
+            point("2026-12-08T23:59:10Z"),
+            point("2026-12-08T23:59:50Z"),
+            point("2026-12-09T00:00:05Z"),
+            point("2026-12-09T01:00:30+01:00"),
+        ]
+    }
+
+    with app.test_client() as client:
+        client.post("/dump", data=json.dumps(payload), content_type="application/json")
+
+    root = tmp_path / "incognita_raw_data"
+    written = {
+        p.relative_to(root).parent.as_posix(): [
+            f["properties"]["timestamp"] for f in json.loads(gzip.decompress(p.read_bytes()))["locations"]
+        ]
+        for p in root.rglob("*.geojson.gz")
+    }
+    assert written == {
+        "2026/12/08/23": ["2026-12-08T23:59:10Z", "2026-12-08T23:59:50Z"],
+        "2026/12/09/00": ["2026-12-09T00:00:05Z", "2026-12-09T01:00:30+01:00"],
+    }
+    assert {p.name[:15] for p in root.rglob("*.geojson.gz")} == {"20261208-235900", "20261209-000000"}
+
+
 @patch("incognita.data_api.metrics")
 def test_dump_reports_duplicate_skipped(mock_metrics, monkeypatch, tmp_path):
     """Posting the same content twice reports duplicate_skipped on the second dump."""

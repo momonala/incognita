@@ -1,7 +1,6 @@
 """Basic HTTP server to receive and store GPS incognita_raw_data from iPhone Overland app."""
 
 import gc
-import hashlib
 import hmac
 import json
 import logging
@@ -38,6 +37,7 @@ from incognita.data_models import MotionStatsRange
 from incognita.database import DB_FILE
 from incognita.database import RAW_DATA_ROOT
 from incognita.database import pack_geojson
+from incognita.database import split_into_minute_files
 from incognita.database import update_db
 from incognita.database import write_geojson_file
 from incognita.env import TELEGRAM_CHAT_ID
@@ -403,25 +403,6 @@ def snooze():
     return jsonify({"status": "ok", "snooze_until": snooze_until.isoformat()}), 200
 
 
-def get_hour(ts):
-    """Extract year, month, day, hour, minute from ISO timestamp."""
-    # Parse ISO timestamp (handles 'Z' timezone)
-    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    return str(dt.year), f"{dt.month:02d}", f"{dt.day:02d}", f"{dt.hour:02d}", f"{dt.minute:02d}"
-
-
-def get_content_hash(features):
-    """Generate fast deterministic hash from features - hash first/last timestamp + count."""
-    if not features:
-        return "0000000"
-    # Hash first timestamp, last timestamp, and count for speed
-    first_ts = features[0]["properties"]["timestamp"]
-    last_ts = features[-1]["properties"]["timestamp"]
-    count = len(features)
-    hash_input = f"{first_ts}|{last_ts}|{count}".encode()
-    return hashlib.md5(hash_input).hexdigest()[:7]
-
-
 def _get_coordinates_window(lookback_hours: int) -> tuple[datetime, datetime]:
     """Return the UTC window used by the coordinates endpoints."""
     end_dt = datetime.now(UTC)
@@ -469,36 +450,22 @@ def _trip_points_to_api_paths(start_dt: datetime, end_dt: datetime) -> list[list
 @app.route("/dump", methods=["POST"])
 @log_payload_size
 def dump():
-    """Receive and store GPS GeoJSON incognita_raw_data/ from iPhone."""
-    data = request.get_data()
-
-    # Parse and format JSON with indentation
-    json_data = json.loads(data.decode())
-    locations = json_data.get("locations", [])
+    """Store an upload of GPS points as one gzipped GeoJSON file per UTC minute."""
+    payload = json.loads(request.get_data())
     metrics.increment("files_received")
-    metrics.gauge("locations_count", len(locations))
+    metrics.gauge("locations_count", len(payload.get("locations", [])))
 
-    # Get timestamp from first location to determine directory structure
-    first_timestamp = locations[0]["properties"]["timestamp"]
-    year, month, day, hour, minute = get_hour(first_timestamp)
-
-    # Create directory structure: incognita_raw_data/YYYY/MM/DD/HH/
-    target_path = Path("incognita_raw_data") / year / month / day / hour
-    target_path.mkdir(parents=True, exist_ok=True)
-
-    # Generate deterministic filename using content hash
-    content_hash = get_content_hash(locations)
-    file_name = target_path / f"{year}{month}{day}-{hour}{minute}00-{content_hash}.geojson.gz"
-
-    # Only write if file doesn't exist (avoid duplicates)
-    if not file_name.exists():
-        write_geojson_file(file_name, pack_geojson(json_data))
-        logger.debug("Wrote file_name=%s", file_name)
+    for relative_path, minute_payload in split_into_minute_files(payload):
+        file_name = Path("incognita_raw_data") / relative_path
+        if file_name.exists():
+            logger.warning("File already exists, skipping: %s", file_name)
+            metrics.increment("duplicate_skipped")
+            continue
+        file_name.parent.mkdir(parents=True, exist_ok=True)
+        write_geojson_file(file_name, pack_geojson(minute_payload))
+        logger.debug("Wrote %s", file_name)
         update_db(str(file_name))
         metrics.increment("wrote_file")
-    else:
-        logging.warning(f"File already exists, skipping: {file_name=}")
-        metrics.increment("duplicate_skipped")
     return jsonify({"result": "ok"})
 
 

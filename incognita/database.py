@@ -1,4 +1,5 @@
 import gzip
+import hashlib
 import json
 import logging
 import os
@@ -6,6 +7,8 @@ import platform
 import sqlite3
 import uuid
 import zlib
+from datetime import UTC
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -87,6 +90,31 @@ def create_timestamp_index() -> None:
 def find_geojson_files(root: Path) -> list[Path]:
     """Return every raw gzipped GeoJSON file under root, sorted by path."""
     return sorted(root.rglob("*.geojson.gz"))
+
+
+def _content_hash(features: list[dict]) -> str:
+    first_ts = features[0]["properties"]["timestamp"]
+    last_ts = features[-1]["properties"]["timestamp"]
+    return hashlib.md5(f"{first_ts}|{last_ts}|{len(features)}".encode()).hexdigest()[:7]
+
+
+def split_into_minute_files(payload: dict) -> list[tuple[Path, dict]]:
+    """Split an upload into one payload per UTC minute of its points' own timestamps.
+
+    Returns (path relative to the raw data root, payload) pairs. Each payload keeps the upload's
+    other top-level keys.
+    """
+    by_minute: dict[datetime, list[dict]] = {}
+    for feature in payload["locations"]:
+        ts = datetime.fromisoformat(feature["properties"]["timestamp"]).astimezone(UTC)
+        by_minute.setdefault(ts.replace(second=0, microsecond=0), []).append(feature)
+    return [
+        (
+            Path(f"{minute:%Y/%m/%d/%H}") / f"{minute:%Y%m%d-%H%M}00-{_content_hash(features)}.geojson.gz",
+            {**payload, "locations": features},
+        )
+        for minute, features in sorted(by_minute.items())
+    ]
 
 
 def pack_geojson(payload: dict) -> bytes:
