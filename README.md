@@ -337,6 +337,16 @@ plain indented `.geojson`, frozen.
 3. Copy the live mirror on top: `rclone copy r2:incognita/raw incognita_raw_data/`.
 4. Rebuild SQLite: `uv run refresh-db`.
 
+### Local copy on the Mac
+
+On macOS the raw tree lives beside the repo, at `~/code/projects/incognita_raw_data`. Seed it once with the restore steps above, then pull new files from the live mirror whenever you need them:
+
+```bash
+rclone copy r2:incognita/raw ../incognita_raw_data --transfers 32 --fast-list
+```
+
+The mirror never deletes, so files removed or re-filed on the Pi stay in the local copy until you remove them by hand. The SQLite databases are not in R2: use `deploy db pull`, or rebuild with `uv run refresh-db`.
+
 ### Database Refresh
 
 Rebuild database from raw files:
