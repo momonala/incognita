@@ -49,10 +49,16 @@ def test_find_files_changed_since_includes_late_arrivals_in_old_days(tmp_path):
     _file(tmp_path, "2026/11/02/08/late.geojson.gz", NOW - timedelta(minutes=5))
     _file(tmp_path, "2026/11/09/11/new.geojson.gz.abc.tmp", NOW)
     _file(tmp_path, ".DS_Store", NOW)
+    _file(tmp_path, "fiido_rides/old-ride.json.gz", NOW - timedelta(days=8))
+    _file(tmp_path, "fiido_rides/new-ride.json.gz", NOW - timedelta(minutes=10))
 
     found = find_files_changed_since(tmp_path, since)
 
-    assert found == [Path("2026/11/02/08/late.geojson.gz"), Path("2026/11/09/11/new.geojson.gz")]
+    assert found == [
+        Path("2026/11/02/08/late.geojson.gz"),
+        Path("2026/11/09/11/new.geojson.gz"),
+        Path("fiido_rides/new-ride.json.gz"),
+    ]
 
 
 def test_main_uploads_new_files_and_advances_the_marker(tmp_path, rclone):

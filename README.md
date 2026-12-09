@@ -152,7 +152,7 @@ All endpoints except `/`, `/status` and `/observability` need the `Authorization
 |----------|--------|-------------|
 | `/` | GET | Health check |
 | `/status` | GET | Server status |
-| `/dump` | POST | Receive GeoJSON location data from Overland app |
+| `/dump` | POST | Receive GeoJSON location data (stored one file per UTC minute), or a Fiido Ride upload (stored whole, see [Fiido rides](#fiido-rides)) |
 | `/heartbeat` | POST | Heartbeat endpoint for monitoring; forwards to web app |
 | `/snooze` | POST | Mute downtime alerts for `{"minutes": 1–1440}` or `{"hours": 1–24}` (phone intentionally offline); `minutes` wins if both are sent |
 | `/ios-dump` | POST | Receive HealthKit sample batches from the iOS export app |
@@ -252,6 +252,26 @@ overland (table)
 └── geojson_file: TEXT (source file path)
 ```
 
+Fiido Ride uploads (`/dump` bodies with a `fiido_ride` field) go to their own tables in the same database, never to `overland`:
+```
+fiido_rides (table, one row per ride)
+├── id: TEXT (PK, the app's ride UUID)
+├── start_time, end_time: TEXT
+├── start_odometer_km, end_odometer_km: REAL
+├── start_battery_pct, end_battery_pct: INTEGER
+├── max_speed_kmh: REAL
+└── app_version: TEXT
+
+fiido_gps (table, one row per GPS fix)
+├── ride_id: TEXT (fiido_rides.id)
+├── time: TEXT (ISO 8601 with milliseconds)
+├── lat, lon: REAL
+├── altitude: REAL (meters)
+├── speed: REAL (m/s)
+├── course: REAL (degrees)
+└── horizontal_accuracy: REAL (meters)
+```
+
 One table per HealthKit metric (`data/health_data.db`, schema in `health_database.py`), one row per sample:
 ```
 <metric> (table, e.g. step_count, heart_rate, distance, active_energy, flights_climbed)
@@ -288,10 +308,19 @@ incognita_raw_data/
 Each file is the posted GeoJSON as compact JSON (no indentation), gzipped. Read one with
 `gzip.open(path, "rt")` or `zcat file.geojson.gz`.
 
+`/dump` splits each upload by its points' own UTC timestamps, so a file only ever holds one minute.
 Files are named using:
-- Date/time prefix: `YYYYMMDD-HHMM00`
+- Date/time prefix: `YYYYMMDD-HHMM00`, the minute the points belong to
 - Content hash: Deterministic hash based on first/last timestamp + count
 - Prevents duplicates: Same content = same filename
+
+### Fiido rides
+
+A `/dump` body with a `fiido_ride` field is a whole e-bike ride from the Fiido Ride app. It is kept
+whole at `incognita_raw_data/fiido_rides/<ride id>.json.gz` and parsed into `fiido_rides` and
+`fiido_gps`. Its points never reach `overland`, because the phone records the same ride. The ride's
+telemetry frames stay only in the raw file; Fiido Ride's `sync/sync.sh` pulls these files and decodes
+them. A ride ID that is already stored is skipped.
 
 ### Migrating plain `.geojson` files to gzip
 
@@ -312,7 +341,7 @@ Each converted file is fsynced before its original is deleted. On the Pi's SD ca
 ### Backup to Cloudflare R2
 
 `projects_incognita_raw-r2-mirror.timer` runs `incognita.scripts.mirror_raw_to_r2` every hour. It
-uploads every `.geojson.gz` modified since the last successful run (minus a 15-minute overlap) to
+uploads every `.geojson.gz` and Fiido ride file modified since the last successful run (minus a 15-minute overlap) to
 `r2:incognita/raw/`, one object per file at the same relative path, then records the run's start time in
 `~/.local/state/incognita-r2-mirror/last_success`. A failed run leaves that marker alone, so the next run
 retries the same files, and the unit shows as failed.
@@ -342,7 +371,7 @@ plain indented `.geojson`, frozen.
 On macOS the raw tree lives beside the repo, at `~/code/projects/incognita_raw_data`. Seed it once with the restore steps above, then pull new files from the live mirror whenever you need them:
 
 ```bash
-rclone copy r2:incognita/raw ../incognita_raw_data --transfers 32 --fast-list
+rclone copy r2:incognita/raw ../incognita_raw_data --transfers 32 --fast-list --size-only
 ```
 
 The mirror never deletes, so files removed or re-filed on the Pi stay in the local copy until you remove them by hand. The SQLite databases are not in R2: use `deploy db pull`, or rebuild with `uv run refresh-db`.
@@ -356,6 +385,7 @@ uv run refresh-db
 
 This script:
 - Processes all `.geojson.gz` files in `incognita_raw_data/`
+- Rebuilds `fiido_rides` and `fiido_gps` from `incognita_raw_data/fiido_rides/`
 - Uses parallel processing for speed
 - Creates SQLite database with WAL mode
 - Filters by horizontal accuracy
@@ -382,7 +412,8 @@ The backfill only recomputes days whose fingerprint is missing or changed, so re
 
 | Path | Purpose |
 |------|---------|
-| `../incognita_raw_data/YYYY/MM/DD/HH/` | Raw `.geojson.gz` files by date/hour (inside the project directory on the Pi) |
+| `../incognita_raw_data/YYYY/MM/DD/HH/` | Raw `.geojson.gz` files, one per UTC minute (inside the project directory on the Pi) |
+| `../incognita_raw_data/fiido_rides/` | Fiido Ride uploads, one `.json.gz` per ride |
 | `r2:incognita/raw/` | Hourly per-file mirror of the raw tree |
 | `r2:incognita/raw_data/` | Frozen per-day archives of the raw tree from before the mirror (plain `.geojson`) |
 | `data/geo_data.db` | SQLite database with all location data (tracked via Git LFS) |

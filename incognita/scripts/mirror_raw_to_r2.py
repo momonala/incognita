@@ -9,6 +9,7 @@ from typing import Annotated
 
 import typer
 
+from incognita import fiido
 from incognita.database import RAW_DATA_ROOT
 from incognita.database import find_geojson_files
 
@@ -23,9 +24,13 @@ STATE_FILE = (
 
 
 def find_files_changed_since(root: Path, since: datetime) -> list[Path]:
-    """Return raw gzipped GeoJSON files modified at or after `since`, as paths relative to root."""
+    """Return raw GeoJSON and Fiido ride files modified at or after `since`, as paths relative to root."""
     cutoff = since.timestamp()
-    return [path.relative_to(root) for path in find_geojson_files(root) if path.stat().st_mtime >= cutoff]
+    return [
+        path.relative_to(root)
+        for path in find_geojson_files(root) + fiido.find_ride_files(root)
+        if path.stat().st_mtime >= cutoff
+    ]
 
 
 def read_last_success(state_file: Path) -> datetime | None:

@@ -7,8 +7,10 @@ from pathlib import Path
 
 from tqdm import tqdm
 
+from incognita import fiido
 from incognita.database import DB_FILE
 from incognita.database import DB_NAME
+from incognita.database import connect
 from incognita.database import create_timestamp_index
 from incognita.database import find_geojson_files
 from incognita.database import update_db
@@ -70,6 +72,12 @@ def main() -> None:
 
     # Create index after all data is loaded
     create_timestamp_index()
+
+    ride_files = fiido.find_ride_files(root_dir)
+    with connect(db_file) as conn:
+        for ride_file in ride_files:
+            fiido.store_ride(conn, fiido.read_ride_file(ride_file))
+    print(f"Stored {len(ride_files):,} Fiido rides")
 
     # Vacuum database to reclaim space and optimize
     print("Vacuuming database...")

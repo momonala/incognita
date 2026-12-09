@@ -2,6 +2,7 @@
 
 import gzip
 import json
+import sqlite3
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -377,6 +378,87 @@ def test_dump_files_each_point_under_its_own_utc_minute(monkeypatch, tmp_path):
         "2026/12/09/00": ["2026-12-09T00:00:05Z", "2026-12-09T01:00:30+01:00"],
     }
     assert {p.name[:15] for p in root.rglob("*.geojson.gz")} == {"20261208-235900", "20261209-000000"}
+
+
+def _ride_payload():
+    ride_id = "6C255EB6-AC1E-433E-B943-1F692DE6626F"
+    return {
+        "locations": [
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [13.39, 52.53]},
+                "properties": {
+                    "timestamp": ts[:19] + "Z",
+                    "fiido_time": ts,
+                    "speed": 7.2,
+                    "course": 223.8,
+                    "altitude": 42.9,
+                    "horizontal_accuracy": 8.0,
+                    "motion": ["cycling"],
+                    "fiido_ride_id": ride_id,
+                },
+            }
+            for ts in ("2026-12-08T23:59:59.500Z", "2026-12-09T00:01:00.250Z")
+        ],
+        "fiido_ride": {
+            "schema": 1,
+            "app_version": "0.6.0",
+            "ride": {
+                "id": ride_id,
+                "start": "2026-12-08T23:59:59.500Z",
+                "end": "2026-12-09T00:01:00.250Z",
+                "start_odometer_km": 1600.0,
+                "end_odometer_km": 1600.4,
+                "start_battery": 95,
+                "end_battery": 94,
+                "max_speed_kmh": 29.2,
+            },
+            "frames": [["2026-12-08T23:59:59.600Z", 1, "0A0B"]],
+        },
+    }
+
+
+def test_dump_keeps_a_ride_whole_in_its_own_file_and_tables(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    db_file = str(tmp_path / "geo.db")
+    monkeypatch.setattr("incognita.data_api.DB_FILE", db_file)
+    monkeypatch.setattr("incognita.data_api.update_db", lambda filename: pytest.fail("ride reached overland"))
+
+    with app.test_client() as client:
+        response = client.post("/dump", data=json.dumps(_ride_payload()), content_type="application/json")
+
+    assert response.status_code == 200
+    (written,) = (p for p in (tmp_path / "incognita_raw_data").rglob("*") if p.is_file())
+    assert written.relative_to(tmp_path / "incognita_raw_data").as_posix() == (
+        "fiido_rides/6C255EB6-AC1E-433E-B943-1F692DE6626F.json.gz"
+    )
+    assert json.loads(gzip.decompress(written.read_bytes())) == _ride_payload()
+    with sqlite3.connect(db_file) as conn:
+        rides = conn.execute(
+            "SELECT id, start_time, end_battery_pct, app_version FROM fiido_rides"
+        ).fetchall()
+        gps = conn.execute("SELECT time, lat, lon, speed FROM fiido_gps ORDER BY time").fetchall()
+    assert rides == [("6C255EB6-AC1E-433E-B943-1F692DE6626F", "2026-12-08T23:59:59.500Z", 94, "0.6.0")]
+    assert gps == [
+        ("2026-12-08T23:59:59.500Z", 52.53, 13.39, 7.2),
+        ("2026-12-09T00:01:00.250Z", 52.53, 13.39, 7.2),
+    ]
+
+
+@patch("incognita.data_api.metrics")
+def test_dump_skips_a_ride_it_already_has(mock_metrics, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("incognita.data_api.DB_FILE", str(tmp_path / "geo.db"))
+    payload = json.dumps(_ride_payload())
+
+    with app.test_client() as client:
+        client.post("/dump", data=payload, content_type="application/json")
+        mock_metrics.reset_mock()
+        client.post("/dump", data=payload, content_type="application/json")
+
+    mock_metrics.increment.assert_any_call("duplicate_skipped")
+    with sqlite3.connect(tmp_path / "geo.db") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM fiido_gps").fetchone() == (2,)
 
 
 @patch("incognita.data_api.metrics")

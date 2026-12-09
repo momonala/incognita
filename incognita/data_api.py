@@ -26,6 +26,7 @@ from flask import redirect
 from flask import request
 from pydantic import ValidationError
 
+from incognita import fiido
 from incognita.config import DASHBOARD_PORT
 from incognita.config import DATA_API_PORT
 from incognita.config import SPYGLASS_DASHBOARD_URL
@@ -36,6 +37,7 @@ from incognita.data_models import HealthKitBatch
 from incognita.data_models import MotionStatsRange
 from incognita.database import DB_FILE
 from incognita.database import RAW_DATA_ROOT
+from incognita.database import connect
 from incognita.database import pack_geojson
 from incognita.database import split_into_minute_files
 from incognita.database import update_db
@@ -447,6 +449,20 @@ def _trip_points_to_api_paths(start_dt: datetime, end_dt: datetime) -> list[list
     ]
 
 
+def _store_fiido_ride(payload: dict) -> None:
+    """Keep a Fiido Ride upload whole in its own file and tables, out of the location history."""
+    file_name = fiido.ride_file(Path("incognita_raw_data"), payload)
+    if file_name.exists():
+        logger.warning("Ride already stored, skipping: %s", file_name)
+        metrics.increment("duplicate_skipped")
+        return
+    file_name.parent.mkdir(parents=True, exist_ok=True)
+    write_geojson_file(file_name, pack_geojson(payload))
+    with connect(DB_FILE) as conn:
+        fiido.store_ride(conn, payload)
+    metrics.increment("wrote_file")
+
+
 @app.route("/dump", methods=["POST"])
 @log_payload_size
 def dump():
@@ -454,6 +470,10 @@ def dump():
     payload = json.loads(request.get_data())
     metrics.increment("files_received")
     metrics.gauge("locations_count", len(payload.get("locations", [])))
+
+    if fiido.is_ride_upload(payload):
+        _store_fiido_ride(payload)
+        return jsonify({"result": "ok"})
 
     for relative_path, minute_payload in split_into_minute_files(payload):
         file_name = Path("incognita_raw_data") / relative_path
