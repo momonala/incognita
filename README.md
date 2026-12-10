@@ -260,6 +260,7 @@ fiido_rides (table, one row per ride)
 ├── start_odometer_km, end_odometer_km: REAL
 ├── start_battery_pct, end_battery_pct: INTEGER
 ├── max_speed_kmh: REAL
+├── temperature_c: REAL (air temperature at the start, from Open-Meteo; NULL if unknown)
 └── app_version: TEXT
 
 fiido_gps (table, one row per GPS fix)
@@ -321,6 +322,33 @@ whole at `incognita_raw_data/fiido_rides/<ride id>.json.gz` and parsed into `fii
 `fiido_gps`. Its points never reach `overland`, because the phone records the same ride. The ride's
 telemetry frames stay only in the raw file; Fiido Ride's `sync/sync.sh` pulls these files and decodes
 them. A ride ID that is already stored is skipped.
+
+Uploads from Fiido Ride 0.6.7 on carry `temperature_c`. `fiido_rides` gained that column then; an older
+database needs it added before the new code starts, or storing a ride fails:
+
+```bash
+sqlite3 data/geo_data.db "ALTER TABLE fiido_rides ADD COLUMN temperature_c REAL"
+```
+
+To add the temperature to rides uploaded before that, look it up and rebuild `fiido_rides` and `fiido_gps`
+from the files:
+
+```bash
+uv run python -m incognita.scripts.backfill_fiido_temperature --dry-run
+uv run python -m incognita.scripts.backfill_fiido_temperature
+```
+
+It only rewrites files without `temperature_c`, so it's safe to re-run.
+
+The R2 mirror copies with `--immutable` and would fail every run on a rewritten file it already has. Right after
+the backfill, overwrite those copies once, outside the mirror (on the Pi, from the repo, where the raw data lives):
+
+```bash
+rclone copy incognita_raw_data/fiido_rides r2:incognita/raw/fiido_rides --include "*.json.gz"
+```
+
+This is the one exception to never overwriting in R2: the new files hold everything the old ones did, plus the
+temperature.
 
 ### Migrating plain `.geojson` files to gzip
 

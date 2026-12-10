@@ -412,6 +412,7 @@ def _ride_payload():
                 "start_battery": 95,
                 "end_battery": 94,
                 "max_speed_kmh": 29.2,
+                "temperature_c": 1.5,
             },
             "frames": [["2026-12-08T23:59:59.600Z", 1, "0A0B"]],
         },
@@ -435,10 +436,10 @@ def test_dump_keeps_a_ride_whole_in_its_own_file_and_tables(monkeypatch, tmp_pat
     assert json.loads(gzip.decompress(written.read_bytes())) == _ride_payload()
     with sqlite3.connect(db_file) as conn:
         rides = conn.execute(
-            "SELECT id, start_time, end_battery_pct, app_version FROM fiido_rides"
+            "SELECT id, start_time, end_battery_pct, temperature_c, app_version FROM fiido_rides"
         ).fetchall()
         gps = conn.execute("SELECT time, lat, lon, speed FROM fiido_gps ORDER BY time").fetchall()
-    assert rides == [("6C255EB6-AC1E-433E-B943-1F692DE6626F", "2026-12-08T23:59:59.500Z", 94, "0.6.0")]
+    assert rides == [("6C255EB6-AC1E-433E-B943-1F692DE6626F", "2026-12-08T23:59:59.500Z", 94, 1.5, "0.6.0")]
     assert gps == [
         ("2026-12-08T23:59:59.500Z", 52.53, 13.39, 7.2),
         ("2026-12-09T00:01:00.250Z", 52.53, 13.39, 7.2),

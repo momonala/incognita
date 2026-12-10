@@ -15,6 +15,7 @@ _SCHEMA = """
         start_battery_pct INTEGER,
         end_battery_pct INTEGER,
         max_speed_kmh REAL,
+        temperature_c REAL,
         app_version TEXT
     );
     CREATE TABLE IF NOT EXISTS fiido_gps (
@@ -63,8 +64,8 @@ def store_ride(conn: sqlite3.Connection, payload: dict) -> None:
         """
         INSERT OR REPLACE INTO fiido_rides
             (id, start_time, end_time, start_odometer_km, end_odometer_km, start_battery_pct, end_battery_pct,
-             max_speed_kmh, app_version)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             max_speed_kmh, temperature_c, app_version)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             ride["id"],
@@ -75,6 +76,7 @@ def store_ride(conn: sqlite3.Connection, payload: dict) -> None:
             ride["start_battery"],
             ride["end_battery"],
             ride["max_speed_kmh"],
+            ride.get("temperature_c"),
             upload["app_version"],
         ),
     )
