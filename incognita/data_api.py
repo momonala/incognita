@@ -26,6 +26,7 @@ from flask import redirect
 from flask import request
 from pydantic import ValidationError
 
+from incognita import apns
 from incognita import fiido
 from incognita.config import DASHBOARD_PORT
 from incognita.config import DATA_API_PORT
@@ -403,6 +404,17 @@ def snooze():
 
     snooze_until = heartbeat_watchdog.snooze(minutes)
     return jsonify({"status": "ok", "snooze_until": snooze_until.isoformat()}), 200
+
+
+@app.route("/push-token", methods=["POST"])
+def push_token():
+    """Store the APNs device token the Trace app gets from iOS on each launch."""
+    body = request.get_json(silent=True) or {}
+    try:
+        apns.save_device_token(body["token"])
+    except (KeyError, TypeError, ValueError):
+        return jsonify({"error": "send token as a hex string"}), 400
+    return jsonify({"status": "ok"}), 200
 
 
 def _get_coordinates_window(lookback_hours: int) -> tuple[datetime, datetime]:

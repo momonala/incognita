@@ -36,6 +36,9 @@ Personal GPS tracking and travel visualization system. Collects location data fr
    GOOGLE_MAPS_API_KEY=...     # Optional (some views)
    TELEGRAM_TOKEN=...          # Optional (heartbeat alerts)
    TELEGRAM_CHAT_ID=...        # Optional (heartbeat alerts)
+   APNS_KEY="..."              # Optional (push to Trace): the .p8 key on one line, newlines as \n
+   APNS_KEY_ID=...             # Optional (push to Trace)
+   APNS_TEAM_ID=...            # Optional (push to Trace)
    ```
 
 3. Initialize the database — see [Database Refresh](#database-refresh).
@@ -77,6 +80,7 @@ incognita/
 ├── incognita/
 │   ├── app.py                  # Main Flask web app (port 5004)
 │   ├── data_api.py             # GPS data receiver server (port 5003)
+│   ├── apns.py                 # Push notifications to the Trace app
 │   ├── database.py             # SQLite ingest and GeoJSON parsing
 │   ├── health_database.py      # HealthKit sample ingest/query (health_data.db)
 │   ├── motion_stats.py         # Daily motion stats from geo_data.db
@@ -110,7 +114,8 @@ incognita/
 │   └── styles.css
 ├── data/
 │   ├── geo_data.db             # SQLite database: GPS/motion data
-│   └── health_data.db          # SQLite database: HealthKit samples
+│   ├── health_data.db          # SQLite database: HealthKit samples
+│   └── push_device_token       # Push token of the phone running Trace
 ```
 
 ## Architecture
@@ -155,6 +160,7 @@ All endpoints except `/`, `/status` and `/observability` need the `Authorization
 | `/dump` | POST | Receive GeoJSON location data (stored one file per UTC minute), or a Fiido Ride upload (stored whole, see [Fiido rides](#fiido-rides)) |
 | `/heartbeat` | POST | Heartbeat endpoint for monitoring; forwards to web app |
 | `/snooze` | POST | Mute downtime alerts for `{"minutes": 1–1440}` or `{"hours": 1–24}` (phone intentionally offline); `minutes` wins if both are sent |
+| `/push-token` | POST | Store the phone's push token (`{"token": "<hex>"}`), sent by Trace on each launch |
 | `/ios-dump` | POST | Receive HealthKit sample batches from the iOS export app |
 | `/health-data` | GET | Daily HealthKit summary (steps, distance, energy, flights climbed) |
 | `/motion-stats` | GET | Daily GPS motion summary from SQLite (distance, speed, altitude, by motion type) |
