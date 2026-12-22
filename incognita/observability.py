@@ -25,6 +25,8 @@ def configure_logging(level: int = logging.INFO) -> None:
     """
     _spyglass_configure_logging(host=SPYGLASS_HOST, project="incognita", level=level)
     logging.getLogger("werkzeug").setLevel(logging.WARNING)
+    # httpx logs each request URL at INFO, and APNs URLs contain the phone's push token.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 def timed(func: Callable[..., object]) -> Callable[..., object]:

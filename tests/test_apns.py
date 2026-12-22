@@ -49,7 +49,7 @@ def test_alert_request_matches_the_apns_contract(signing_key):
     server = FakeApns(httpx.Response(200))
     client = ApnsClient(transport=httpx.MockTransport(server), clock=lambda: START)
 
-    client.send_alert(DEVICE_TOKEN, "Trace stopped", "No heartbeat for 1m, 0s")
+    client.send_alert(DEVICE_TOKEN, "Heartbeat lost", "1m ago")
 
     [request] = server.requests
     assert str(request.url) == f"https://api.sandbox.push.apple.com/3/device/{DEVICE_TOKEN}"
@@ -60,7 +60,7 @@ def test_alert_request_matches_the_apns_contract(signing_key):
     assert request.headers["apns-collapse-id"] == "heartbeat"
     assert json.loads(request.content) == {
         "aps": {
-            "alert": {"title": "Trace stopped", "body": "No heartbeat for 1m, 0s"},
+            "alert": {"title": "Heartbeat lost", "body": "1m ago"},
             "sound": "default",
             "category": "HEARTBEAT_LOST",
         }

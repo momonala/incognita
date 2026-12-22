@@ -3,10 +3,13 @@
 from datetime import datetime
 from datetime import timedelta
 
+import httpx
 import pytest
 
+from incognita import apns
 from incognita import data_api
 from incognita.data_api import Down
+from incognita.data_api import PushNotifier
 from incognita.data_api import Snoozed
 from incognita.data_api import Up
 from incognita.data_api import Watchdog
@@ -27,17 +30,11 @@ class FakeClock:
 
 
 class FakeNotifier:
-    def __init__(self, fail_sends: bool = False):
-        self.sent: list[str] = []
-        self.deleted: list[int] = []
-        self.fail_sends = fail_sends
+    def __init__(self):
+        self.sent: list[tuple[str, str]] = []
 
-    def send(self, message: str) -> int | None:
-        self.sent.append(message)
-        return None if self.fail_sends else 100 + len(self.sent)
-
-    def delete(self, message_id: int) -> None:
-        self.deleted.append(message_id)
+    def send(self, title: str, body: str) -> None:
+        self.sent.append((title, body))
 
 
 @pytest.fixture
@@ -74,7 +71,7 @@ def test_first_alert_fires_at_exactly_60_seconds_with_exact_text(watchdog, clock
     assert watchdog.state == Up()
 
     tick_at(watchdog, clock, 60)
-    assert notifier.sent == ["🪦 No heartbeat for 1m, 0s!\nLast received at 2025-01-01 12:00:00"]
+    assert notifier.sent == [("🪦 Heartbeat lost 🪦", "1m ago · 1 Jan 12:00")]
     assert watchdog.state == Down(1)
 
 
@@ -95,21 +92,8 @@ def test_each_escalation_fires_at_its_exact_threshold(watchdog, clock, notifier,
 
 def test_late_tick_fires_one_alert_and_advances_one_level(watchdog, clock, notifier):
     tick_at(watchdog, clock, 700)
-    assert notifier.sent == ["🪦 No heartbeat for 11m, 40s!\nLast received at 2025-01-01 12:00:00"]
+    assert notifier.sent == [("🪦 Heartbeat lost 🪦", "11m ago · 1 Jan 12:00")]
     assert watchdog.state == Down(1)
-
-
-def test_each_new_alert_deletes_the_previous_one(watchdog, clock, notifier):
-    drive_to_level(watchdog, clock, 3)
-    assert notifier.deleted == [101, 102]
-
-
-def test_failed_send_leaves_nothing_to_delete(clock):
-    notifier = FakeNotifier(fail_sends=True)
-    watchdog = Watchdog(notifier, clock=clock)
-    drive_to_level(watchdog, clock, 2)
-    assert len(notifier.sent) == 2
-    assert notifier.deleted == []
 
 
 def test_recovery_on_next_tick_after_heartbeat_then_escalation_restarts(watchdog, clock, notifier):
@@ -128,8 +112,7 @@ def test_recovery_on_next_tick_after_heartbeat_then_escalation_restarts(watchdog
     assert len(notifier.sent) == sent_before
     tick_at(watchdog, clock, 8060)
     assert len(notifier.sent) == sent_before + 1
-    assert notifier.sent[-1] == "🪦 No heartbeat for 1m, 0s!\nLast received at 2025-01-01 14:13:20"
-    assert notifier.deleted[-1] == 100 + sent_before
+    assert notifier.sent[-1] == ("🪦 Heartbeat lost 🪦", "1m ago · 1 Jan 14:13")
     assert watchdog.state == Down(1)
 
 
@@ -147,14 +130,13 @@ def test_recovery_needs_downtime_below_first_threshold(watchdog, clock, notifier
 
 def test_snooze_suppresses_alerts_until_boundary(watchdog, clock, notifier):
     watchdog.snooze(60)
-    notifier.sent.clear()
 
     tick_at(watchdog, clock, 3599)
     assert notifier.sent == []
     assert watchdog.state == Snoozed(NOON + timedelta(hours=1), 0)
 
     tick_at(watchdog, clock, 3600)
-    assert notifier.sent == ["🪦 No heartbeat for 1h, 0m, 0s!\nLast received at 2025-01-01 12:00:00"]
+    assert notifier.sent == [("🪦 Heartbeat lost 🪦", "1h ago · 1 Jan 12:00")]
     assert watchdog.state == Down(1)
 
 
@@ -178,18 +160,8 @@ def test_snooze_during_down_restarts_escalation_at_first_level(watchdog, clock, 
     assert len(notifier.sent) == sent_before + 3
 
 
-def test_snooze_message_does_not_replace_the_live_alert(watchdog, clock, notifier):
-    tick_at(watchdog, clock, 60)
-    clock.at(61)
-    watchdog.snooze(1)
-    tick_at(watchdog, clock, 62)
-    tick_at(watchdog, clock, 121)
-    assert notifier.deleted == [101]
-
-
 def test_heartbeat_during_snooze_keeps_snooze(watchdog, clock, notifier):
     watchdog.snooze(60)
-    notifier.sent.clear()
     clock.at(1800)
     watchdog.on_heartbeat()
 
@@ -200,7 +172,7 @@ def test_heartbeat_during_snooze_keeps_snooze(watchdog, clock, notifier):
     tick_at(watchdog, clock, 3599)
     assert notifier.sent == []
     tick_at(watchdog, clock, 3600)
-    assert notifier.sent == ["🪦 No heartbeat for 30m, 0s!\nLast received at 2025-01-01 12:30:00"]
+    assert notifier.sent == [("🪦 Heartbeat lost 🪦", "30m ago · 1 Jan 12:30")]
     assert watchdog.state == Down(1)
 
 
@@ -216,9 +188,7 @@ def test_snooze_with_no_tick_inside_window_keeps_escalation_level(watchdog, cloc
     assert len(notifier.sent) == sent_before
 
     tick_at(watchdog, clock, 3600)
-    assert notifier.sent[sent_before:] == [
-        "🪦 No heartbeat for 1h, 0m, 0s!\nLast received at 2025-01-01 12:00:00"
-    ]
+    assert notifier.sent[sent_before:] == [("🪦 Heartbeat lost 🪦", "1h ago · 1 Jan 12:00")]
     assert watchdog.state == Down(4)
 
 
@@ -264,7 +234,6 @@ def test_level_advances_into_quiet_hours_without_sending():
     clock.now = datetime(2025, 1, 1, 23, 3, 0)
     watchdog.on_tick()
     assert len(notifier.sent) == 1
-    assert notifier.deleted == []
     assert watchdog.state == Down(2)
 
 
@@ -307,22 +276,22 @@ def test_heartbeat_endpoint_survives_dashboard_failure(monkeypatch, app_watchdog
 
 
 @pytest.mark.parametrize(
-    "body,until,announcement",
+    "body,until",
     [
-        ({"hours": 3}, datetime(2025, 1, 1, 15, 0), "😴 Alerts snoozed for 3h00m, until 15:00"),
-        ({"minutes": 95}, datetime(2025, 1, 1, 13, 35), "😴 Alerts snoozed for 1h35m, until 13:35"),
-        ({"minutes": 1, "hours": 5}, datetime(2025, 1, 1, 12, 1), "😴 Alerts snoozed for 0h01m, until 12:01"),
-        ({"minutes": 1440}, datetime(2025, 1, 2, 12, 0), "😴 Alerts snoozed for 24h00m, until 12:00"),
+        ({"hours": 3}, datetime(2025, 1, 1, 15, 0)),
+        ({"minutes": 95}, datetime(2025, 1, 1, 13, 35)),
+        ({"minutes": 1, "hours": 5}, datetime(2025, 1, 1, 12, 1)),
+        ({"minutes": 1440}, datetime(2025, 1, 2, 12, 0)),
     ],
 )
-def test_snooze_endpoint(app_watchdog, notifier, body, until, announcement):
+def test_snooze_endpoint(app_watchdog, notifier, body, until):
     with app.test_client() as client:
         response = client.post("/snooze", json=body)
 
     assert response.status_code == 200
     assert response.get_json() == {"status": "ok", "snooze_until": until.isoformat()}
     assert app_watchdog.state == Snoozed(until, 0)
-    assert notifier.sent == [announcement]
+    assert notifier.sent == []
 
 
 def test_rejected_snooze_leaves_state_alone(app_watchdog, notifier):
@@ -333,3 +302,59 @@ def test_rejected_snooze_leaves_state_alone(app_watchdog, notifier):
     assert response.get_json() == {"error": "snooze must be between 1 minute and 24 hours"}
     assert app_watchdog.state == Up()
     assert notifier.sent == []
+
+
+class FakeApnsClient:
+    def __init__(self, error: Exception | None = None):
+        self.error = error
+        self.sent: list[tuple[str, str, str]] = []
+
+    def send_alert(self, device_token: str, title: str, body: str) -> None:
+        self.sent.append((device_token, title, body))
+        if self.error:
+            raise self.error
+
+
+@pytest.fixture
+def token_file(monkeypatch, tmp_path):
+    path = tmp_path / "push_device_token"
+    monkeypatch.setattr(apns, "DEVICE_TOKEN_FILE", path)
+    return path
+
+
+def test_push_notifier_sends_to_the_registered_phone(token_file):
+    token_file.write_text("ab12")
+    client = FakeApnsClient()
+    PushNotifier(client).send("title", "body")
+    assert client.sent == [("ab12", "title", "body")]
+
+
+def test_push_notifier_logs_when_no_phone_is_registered(token_file, caplog):
+    client = FakeApnsClient()
+    PushNotifier(client).send("title", "body")
+    assert client.sent == []
+    assert "no phone is registered" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "error", [httpx.ConnectTimeout("slow"), apns.ApnsError("410"), ValueError("bad key")]
+)
+def test_failed_push_is_logged_and_the_watchdog_keeps_running(token_file, clock, caplog, error):
+    token_file.write_text("ab12")
+    client = FakeApnsClient(error)
+    watchdog = Watchdog(PushNotifier(client), clock=clock)
+
+    drive_to_level(watchdog, clock, 2)
+
+    assert len(client.sent) == 2
+    assert "Failed to push alert" in caplog.text
+
+
+def test_unreadable_token_file_is_logged_and_the_watchdog_keeps_running(token_file, clock, caplog):
+    token_file.write_bytes(b"\xff")
+    watchdog = Watchdog(PushNotifier(FakeApnsClient()), clock=clock)
+
+    drive_to_level(watchdog, clock, 1)
+
+    assert watchdog.state == Down(1)
+    assert "Failed to push alert" in caplog.text

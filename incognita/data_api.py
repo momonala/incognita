@@ -43,8 +43,6 @@ from incognita.database import pack_geojson
 from incognita.database import split_into_minute_files
 from incognita.database import update_db
 from incognita.database import write_geojson_file
-from incognita.env import TELEGRAM_CHAT_ID
-from incognita.env import TELEGRAM_TOKEN
 from incognita.env import TRACE_API_TOKEN
 from incognita.gps_trips_renderer import get_trip_points_for_date_range
 from incognita.health_database import HEALTH_DB_FILE
@@ -68,20 +66,13 @@ TIMESTAMP_FMT = "%Y-%m-%dT%H:%M:%SZ"
 ALERT_SCHEDULE_SEC = (60, 300, 600, 3600)
 
 
-def format_downtime(seconds: float) -> str:
-    """Format seconds into human readable format based on duration."""
-    td = timedelta(seconds=int(seconds))
-    days = td.days
-    hours = td.seconds // 3600
-    minutes = (td.seconds % 3600) // 60
-    seconds = td.seconds % 60
-
-    if days > 0:
-        return f"{days}d, {hours}h, {minutes}m, {seconds}s"
-    elif hours > 0:
-        return f"{hours}h, {minutes}m, {seconds}s"
-    else:
-        return f"{minutes}m, {seconds}s"
+def format_downtime(seconds: int) -> str:
+    """Downtime in its largest whole unit: 59m, 23h, 2d."""
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 24 * 3600:
+        return f"{seconds // 3600}h"
+    return f"{seconds // (24 * 3600)}d"
 
 
 def log_payload_size(f):
@@ -100,37 +91,23 @@ def log_payload_size(f):
 
 
 class Notifier(Protocol):
-    def send(self, message: str) -> int | None: ...
-
-    def delete(self, message_id: int) -> None: ...
+    def send(self, title: str, body: str) -> None: ...
 
 
-class TelegramNotifier:
-    def send(self, message: str) -> int | None:
-        """Send a Telegram message, returning its message_id (or None on failure)."""
-        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-        payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message}
+class PushNotifier:
+    def __init__(self, client: apns.ApnsClient):
+        self._client = client
+
+    def send(self, title: str, body: str) -> None:
+        """Push an alert to the phone. Failures are logged, so they can't stop the watchdog thread."""
         try:
-            response = requests.post(url, json=payload, timeout=10)
-            response_data = response.json()
-            if response_data.get("ok") and "result" in response_data:
-                return response_data["result"]["message_id"]
-            logger.error(f"Failed to send Telegram message: {response_data}")
+            device_token = apns.load_device_token()
+            if device_token is None:
+                logger.error("Alert not pushed: no phone is registered")
+                return
+            self._client.send_alert(device_token, title, body)
         except Exception as e:
-            logger.error(f"Failed to send Telegram message: {e}")
-        return None
-
-    def delete(self, message_id: int) -> None:
-        delete_url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/deleteMessage"
-        payload = {"chat_id": TELEGRAM_CHAT_ID, "message_id": message_id}
-        try:
-            response = requests.post(delete_url, json=payload, timeout=10)
-            if response.json().get("ok"):
-                logger.debug(f"Deleted previous message {message_id}")
-            else:
-                logger.warning(f"Failed to delete previous message {message_id}: {response.json()}")
-        except Exception as e:
-            logger.error(f"Error deleting previous message {message_id}: {e}")
+            logger.error(f"Failed to push alert: {e}")
 
 
 @dataclass(frozen=True)
@@ -160,7 +137,7 @@ def alert_threshold_sec(level: int) -> int:
 
 
 class Watchdog:
-    """Heartbeat watchdog: escalating downtime alerts, snoozable, one live alert message in the chat.
+    """Heartbeat watchdog: escalating downtime alerts, snoozable.
 
     `level` is the number of alerts raised since the last recovery; the next one fires at
     `alert_threshold_sec(level)`. Recovery happens on the first tick that sees the heartbeat
@@ -174,7 +151,6 @@ class Watchdog:
         self._lock = threading.Lock()
         self._state: WatchdogState = Up()
         self._last_heartbeat = clock()
-        self._last_message_id: int | None = None
 
     @property
     def state(self) -> WatchdogState:
@@ -206,7 +182,6 @@ class Watchdog:
             self._state = Snoozed(until, self._state.level if isinstance(self._state, Down | Snoozed) else 0)
         duration = f"{minutes // 60}h{minutes % 60:02d}m"
         logger.info(f"Alerts snoozed for {duration}, until {until:%Y-%m-%d %H:%M:%S}")
-        self._notifier.send(f"😴 Alerts snoozed for {duration}, until {until:%H:%M}")
         return until
 
     def on_tick(self) -> None:
@@ -234,33 +209,20 @@ class Watchdog:
 
         if downtime_sec >= alert_threshold_sec(level):
             self._state = Down(level + 1)
-            return (
-                f"🪦 No heartbeat for {format_downtime(downtime_sec)}!\n"
-                f"Last received at {self._last_heartbeat.strftime('%Y-%m-%d %H:%M:%S')}"
-            )
+            last = self._last_heartbeat
+            return f"{format_downtime(downtime_sec)} ago · {last.day} {last:%b %H:%M}"
         if downtime_sec < ALERT_SCHEDULE_SEC[0] and isinstance(self._state, Down):
             self._state = Up()
         return None
 
     def _send_alert(self, message: str) -> None:
-        """Send an alert, deleting the previous one so the chat shows a single live status."""
         if reason := self.muted_reason(self._clock()):
             logger.debug(f"Skipping alert ({reason})")
             return
-
-        with self._lock:
-            previous_id, self._last_message_id = self._last_message_id, None
-        if previous_id is not None:
-            self._notifier.delete(previous_id)
-
-        message_id = self._notifier.send(message)
-        if message_id is not None:
-            with self._lock:
-                self._last_message_id = message_id
-            logger.debug(f"{message}. Telegram alert sent with ID: {message_id}")
+        self._notifier.send("🪦 Heartbeat lost 🪦", message)
 
 
-heartbeat_watchdog = Watchdog(TelegramNotifier())
+heartbeat_watchdog = Watchdog(PushNotifier(apns.ApnsClient()))
 
 
 @app.route("/", methods=["GET"])

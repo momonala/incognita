@@ -17,7 +17,7 @@ Personal GPS tracking and travel visualization system. Collects location data fr
 - Python 3.12+
 - uv (Python package manager)
 - phone with Trace or Overland installed for GPS dumps
-- Telegram bot token (optional, for alerts)
+- Apple push key (optional, for alerts in Trace)
 - [spyglass](https://github.com/momonala/spyglass) server running locally (optional, for metrics — `cd ../spyglass && uv run spyglass serve`)
 
 ## Installation
@@ -34,11 +34,9 @@ Personal GPS tracking and travel visualization system. Collects location data fr
    ```bash
    MAPBOX_API_KEY=...          # Required for maps
    GOOGLE_MAPS_API_KEY=...     # Optional (some views)
-   TELEGRAM_TOKEN=...          # Optional (heartbeat alerts)
-   TELEGRAM_CHAT_ID=...        # Optional (heartbeat alerts)
-   APNS_KEY="..."              # Optional (push to Trace): the .p8 key on one line, newlines as \n
-   APNS_KEY_ID=...             # Optional (push to Trace)
-   APNS_TEAM_ID=...            # Optional (push to Trace)
+   APNS_KEY="..."              # Optional (heartbeat alerts): the .p8 key on one line, newlines as \n
+   APNS_KEY_ID=...             # Optional (heartbeat alerts)
+   APNS_TEAM_ID=...            # Optional (heartbeat alerts)
    ```
 
 3. Initialize the database — see [Database Refresh](#database-refresh).
@@ -460,7 +458,7 @@ Data API server includes two background threads:
 | Schedule | Task |
 |----------|------|
 | Continuous | Monitor heartbeat endpoint (watchdog) |
-| Escalating | Send Telegram alerts if no heartbeat (1m, 5m, 10m, 60m, then every further hour) |
+| Escalating | Push an alert to Trace if no heartbeat (1m, 5m, 10m, 60m, then every further hour) |
 | Recovery | Reset backoff to 1m when the heartbeat returns (no message sent) |
 | Muting | Suppress alerts during quiet hours (23:00–06:59) or an active `/snooze` window |
 | Hourly | Report raw-data file count, total DB size, process RSS and GC object count to spyglass (`metrics_scheduler`, via the `schedule` library) |

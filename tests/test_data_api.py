@@ -43,11 +43,7 @@ def test_public_routes_need_no_token(path: str, status: int):
 
 @pytest.mark.parametrize(
     "seconds,expected",
-    [
-        (45, "0m, 45s"),
-        (3661, "1h, 1m, 1s"),
-        (90061, "1d, 1h, 1m, 1s"),
-    ],
+    [(60, "1m"), (3599, "59m"), (3600, "1h"), (86399, "23h"), (86400, "1d"), (180000, "2d")],
 )
 def test_format_downtime(seconds: int, expected: str):
     """Verify downtime is formatted correctly for various durations."""
