@@ -116,10 +116,13 @@ def test_silent_updates_stop_when_the_heartbeat_returns_or_alerts_are_snoozed(wa
     assert notifier.silent_updates == []
 
 
-def test_late_tick_fires_one_alert_and_advances_one_level(watchdog, clock, notifier):
+def test_late_tick_fires_one_alert_and_skips_the_missed_levels(watchdog, clock, notifier):
     tick_at(watchdog, clock, 700)
     assert notifier.sent == [("🪦 Heartbeat lost 🪦", "11m ago · 1 Jan 12:00")]
-    assert watchdog.state == Down(1)
+    assert watchdog.state == Down(3)
+
+    tick_at(watchdog, clock, 701)
+    assert len(notifier.sent) == 1
 
 
 def test_recovery_on_next_tick_after_heartbeat_then_escalation_restarts(watchdog, clock, notifier):
@@ -163,10 +166,10 @@ def test_snooze_suppresses_alerts_until_boundary(watchdog, clock, notifier):
 
     tick_at(watchdog, clock, 3600)
     assert notifier.sent == [("🪦 Heartbeat lost 🪦", "1h 0m ago · 1 Jan 12:00")]
-    assert watchdog.state == Down(1)
+    assert watchdog.state == Down(4)
 
 
-def test_snooze_during_down_restarts_escalation_at_first_level(watchdog, clock, notifier):
+def test_snooze_during_down_fires_one_alert_when_it_ends(watchdog, clock, notifier):
     drive_to_level(watchdog, clock, 3)
     clock.at(700)
     watchdog.snooze(10)
@@ -175,15 +178,13 @@ def test_snooze_during_down_restarts_escalation_at_first_level(watchdog, clock, 
     assert watchdog.state == Snoozed(NOON + timedelta(seconds=1300), 0)
 
     sent_before = len(notifier.sent)
-    tick_at(watchdog, clock, 1300)
-    assert watchdog.state == Down(1)
-    tick_at(watchdog, clock, 1301)
-    assert watchdog.state == Down(2)
-    tick_at(watchdog, clock, 1302)
-    assert watchdog.state == Down(3)
-    tick_at(watchdog, clock, 1303)
-    assert watchdog.state == Down(3)
-    assert len(notifier.sent) == sent_before + 3
+    for seconds in range(1300, 3600):
+        tick_at(watchdog, clock, seconds)
+        assert watchdog.state == Down(3)
+    assert len(notifier.sent) == sent_before + 1
+
+    tick_at(watchdog, clock, 3600)
+    assert len(notifier.sent) == sent_before + 2
 
 
 def test_heartbeat_during_snooze_keeps_snooze(watchdog, clock, notifier):
@@ -199,7 +200,7 @@ def test_heartbeat_during_snooze_keeps_snooze(watchdog, clock, notifier):
     assert notifier.sent == []
     tick_at(watchdog, clock, 3600)
     assert notifier.sent == [("🪦 Heartbeat lost 🪦", "30m ago · 1 Jan 12:30")]
-    assert watchdog.state == Down(1)
+    assert watchdog.state == Down(3)
 
 
 def test_snooze_with_no_tick_inside_window_keeps_escalation_level(watchdog, clock, notifier):

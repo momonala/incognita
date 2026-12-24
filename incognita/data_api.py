@@ -146,10 +146,10 @@ def alert_threshold_sec(level: int) -> int:
 class Watchdog:
     """Heartbeat watchdog: escalating downtime alerts, snoozable.
 
-    `level` is the number of audible alerts raised since the last recovery; the next one fires at
-    `alert_threshold_sec(level)`. Recovery happens on the first tick that sees the heartbeat
-    younger than the first threshold. A snooze keeps the level until the first tick inside the
-    snooze window, which drops it to 0.
+    `level` is the number of thresholds passed since the last recovery; the next audible alert fires
+    at `alert_threshold_sec(level)`. Passing several at once, as after a snooze, raises one alert.
+    Recovery happens on the first tick that sees the heartbeat younger than the first threshold.
+    A snooze keeps the level until the first tick inside the snooze window, which drops it to 0.
     """
 
     def __init__(self, notifier: Notifier, clock: Callable[[], datetime] = datetime.now):
@@ -224,7 +224,9 @@ class Watchdog:
         message = f"{format_downtime(downtime_sec)} ago · {last.day} {last:%b %H:%M}"
         is_audible = downtime_sec >= alert_threshold_sec(level)
         if is_audible:
-            self._state = Down(level + 1)
+            while downtime_sec >= alert_threshold_sec(level):
+                level += 1
+            self._state = Down(level)
         elif message == self._last_message:
             return None
         self._last_message = message
