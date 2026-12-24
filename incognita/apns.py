@@ -43,13 +43,17 @@ class ApnsClient:
         self._provider_token = ""
         self._provider_token_issued_at = 0.0
 
-    def send_alert(self, device_token: str, title: str, body: str) -> None:
-        """Show an alert on the phone, replacing the previous one. Raises ApnsError if Apple rejects it."""
+    def send_alert(self, device_token: str, title: str, body: str, *, silent: bool) -> None:
+        """Show an alert on the phone, replacing the previous one. Raises ApnsError if Apple rejects it.
+
+        A silent alert changes the text without a sound or lighting up the screen.
+        """
+        delivery = {"interruption-level": "passive"} if silent else {"sound": "default"}
         payload = {
             "aps": {
                 "alert": {"title": title, "body": body},
-                "sound": "default",
                 "category": "HEARTBEAT_LOST",
+                **delivery,
             }
         }
         headers = {

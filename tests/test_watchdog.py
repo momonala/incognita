@@ -32,9 +32,13 @@ class FakeClock:
 class FakeNotifier:
     def __init__(self):
         self.sent: list[tuple[str, str]] = []
+        self.silent_updates: list[str] = []
 
-    def send(self, title: str, body: str) -> None:
-        self.sent.append((title, body))
+    def send(self, title: str, body: str, *, silent: bool) -> None:
+        if silent:
+            self.silent_updates.append(body)
+        else:
+            self.sent.append((title, body))
 
 
 @pytest.fixture
@@ -90,6 +94,28 @@ def test_each_escalation_fires_at_its_exact_threshold(watchdog, clock, notifier,
     assert watchdog.state == Down(level + 1)
 
 
+def test_downtime_is_updated_silently_once_a_minute_between_alerts(watchdog, clock, notifier):
+    for seconds in range(301):
+        tick_at(watchdog, clock, seconds)
+
+    assert [body for _, body in notifier.sent] == ["1m ago · 1 Jan 12:00", "5m ago · 1 Jan 12:00"]
+    assert notifier.silent_updates == [f"{minutes}m ago · 1 Jan 12:00" for minutes in (2, 3, 4)]
+
+
+def test_silent_updates_stop_when_the_heartbeat_returns_or_alerts_are_snoozed(watchdog, clock, notifier):
+    tick_at(watchdog, clock, 60)
+    watchdog.on_heartbeat()
+    for seconds in range(61, 120):
+        tick_at(watchdog, clock, seconds)
+    assert notifier.silent_updates == []
+
+    tick_at(watchdog, clock, 120)
+    watchdog.snooze(5)
+    for seconds in range(121, 420):
+        tick_at(watchdog, clock, seconds)
+    assert notifier.silent_updates == []
+
+
 def test_late_tick_fires_one_alert_and_advances_one_level(watchdog, clock, notifier):
     tick_at(watchdog, clock, 700)
     assert notifier.sent == [("🪦 Heartbeat lost 🪦", "11m ago · 1 Jan 12:00")]
@@ -136,7 +162,7 @@ def test_snooze_suppresses_alerts_until_boundary(watchdog, clock, notifier):
     assert watchdog.state == Snoozed(NOON + timedelta(hours=1), 0)
 
     tick_at(watchdog, clock, 3600)
-    assert notifier.sent == [("🪦 Heartbeat lost 🪦", "1h ago · 1 Jan 12:00")]
+    assert notifier.sent == [("🪦 Heartbeat lost 🪦", "1h 0m ago · 1 Jan 12:00")]
     assert watchdog.state == Down(1)
 
 
@@ -188,7 +214,7 @@ def test_snooze_with_no_tick_inside_window_keeps_escalation_level(watchdog, cloc
     assert len(notifier.sent) == sent_before
 
     tick_at(watchdog, clock, 3600)
-    assert notifier.sent[sent_before:] == [("🪦 Heartbeat lost 🪦", "1h ago · 1 Jan 12:00")]
+    assert notifier.sent[sent_before:] == [("🪦 Heartbeat lost 🪦", "1h 0m ago · 1 Jan 12:00")]
     assert watchdog.state == Down(4)
 
 
@@ -307,10 +333,10 @@ def test_rejected_snooze_leaves_state_alone(app_watchdog, notifier):
 class FakeApnsClient:
     def __init__(self, error: Exception | None = None):
         self.error = error
-        self.sent: list[tuple[str, str, str]] = []
+        self.sent: list[tuple[str, str, str, bool]] = []
 
-    def send_alert(self, device_token: str, title: str, body: str) -> None:
-        self.sent.append((device_token, title, body))
+    def send_alert(self, device_token: str, title: str, body: str, *, silent: bool) -> None:
+        self.sent.append((device_token, title, body, silent))
         if self.error:
             raise self.error
 
@@ -325,13 +351,13 @@ def token_file(monkeypatch, tmp_path):
 def test_push_notifier_sends_to_the_registered_phone(token_file):
     token_file.write_text("ab12")
     client = FakeApnsClient()
-    PushNotifier(client).send("title", "body")
-    assert client.sent == [("ab12", "title", "body")]
+    PushNotifier(client).send("title", "body", silent=True)
+    assert client.sent == [("ab12", "title", "body", True)]
 
 
 def test_push_notifier_logs_when_no_phone_is_registered(token_file, caplog):
     client = FakeApnsClient()
-    PushNotifier(client).send("title", "body")
+    PushNotifier(client).send("title", "body", silent=True)
     assert client.sent == []
     assert "no phone is registered" in caplog.text
 

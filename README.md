@@ -458,8 +458,9 @@ Data API server includes two background threads:
 | Schedule | Task |
 |----------|------|
 | Continuous | Monitor heartbeat endpoint (watchdog) |
-| Escalating | Push an alert to Trace if no heartbeat (1m, 5m, 10m, 60m, then every further hour) |
-| Recovery | Reset backoff to 1m when the heartbeat returns (no message sent) |
+| Escalating | Push an alert with sound to Trace if no heartbeat (1m, 5m, 10m, 60m, then every further hour) |
+| Every minute | Silently update that same notification with the current downtime (first day only; after that, just the hourly alerts) |
+| Recovery | Reset backoff to 1m when the heartbeat returns (no message sent; Trace removes the notification itself) |
 | Muting | Suppress alerts during quiet hours (23:00–06:59) or an active `/snooze` window |
 | Hourly | Report raw-data file count, total DB size, process RSS and GC object count to spyglass (`metrics_scheduler`, via the `schedule` library) |
 

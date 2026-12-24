@@ -67,12 +67,13 @@ ALERT_SCHEDULE_SEC = (60, 300, 600, 3600)
 
 
 def format_downtime(seconds: int) -> str:
-    """Downtime in its largest whole unit: 59m, 23h, 2d."""
-    if seconds < 3600:
-        return f"{seconds // 60}m"
-    if seconds < 24 * 3600:
-        return f"{seconds // 3600}h"
-    return f"{seconds // (24 * 3600)}d"
+    """Downtime in its two largest units: 59m, 23h 5m, 2d 3h."""
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes}m"
+    if minutes < 24 * 60:
+        return f"{minutes // 60}h {minutes % 60}m"
+    return f"{minutes // (24 * 60)}d {minutes // 60 % 24}h"
 
 
 def log_payload_size(f):
@@ -91,21 +92,21 @@ def log_payload_size(f):
 
 
 class Notifier(Protocol):
-    def send(self, title: str, body: str) -> None: ...
+    def send(self, title: str, body: str, *, silent: bool) -> None: ...
 
 
 class PushNotifier:
     def __init__(self, client: apns.ApnsClient):
         self._client = client
 
-    def send(self, title: str, body: str) -> None:
+    def send(self, title: str, body: str, *, silent: bool) -> None:
         """Push an alert to the phone. Failures are logged, so they can't stop the watchdog thread."""
         try:
             device_token = apns.load_device_token()
             if device_token is None:
                 logger.error("Alert not pushed: no phone is registered")
                 return
-            self._client.send_alert(device_token, title, body)
+            self._client.send_alert(device_token, title, body, silent=silent)
         except Exception as e:
             logger.error(f"Failed to push alert: {e}")
 
@@ -129,6 +130,12 @@ class Snoozed:
 WatchdogState = Up | Down | Snoozed
 
 
+@dataclass(frozen=True)
+class Alert:
+    message: str
+    silent: bool
+
+
 def alert_threshold_sec(level: int) -> int:
     """Downtime at which the alert for `level` fires: the schedule, then every further hour."""
     if level < len(ALERT_SCHEDULE_SEC):
@@ -139,7 +146,7 @@ def alert_threshold_sec(level: int) -> int:
 class Watchdog:
     """Heartbeat watchdog: escalating downtime alerts, snoozable.
 
-    `level` is the number of alerts raised since the last recovery; the next one fires at
+    `level` is the number of audible alerts raised since the last recovery; the next one fires at
     `alert_threshold_sec(level)`. Recovery happens on the first tick that sees the heartbeat
     younger than the first threshold. A snooze keeps the level until the first tick inside the
     snooze window, which drops it to 0.
@@ -151,6 +158,7 @@ class Watchdog:
         self._lock = threading.Lock()
         self._state: WatchdogState = Up()
         self._last_heartbeat = clock()
+        self._last_message = ""
 
     @property
     def state(self) -> WatchdogState:
@@ -191,7 +199,7 @@ class Watchdog:
         if alert is not None:
             self._send_alert(alert)
 
-    def _advance(self, now: datetime) -> str | None:
+    def _advance(self, now: datetime) -> Alert | None:
         match self._state:
             case Snoozed(until) if now < until:
                 self._state = Snoozed(until, 0)
@@ -207,19 +215,26 @@ class Watchdog:
             f"Downtime(s): {downtime_sec:<10} Next Alert(s): {alert_threshold_sec(level):<10} {self._state=}"
         )
 
-        if downtime_sec >= alert_threshold_sec(level):
-            self._state = Down(level + 1)
-            last = self._last_heartbeat
-            return f"{format_downtime(downtime_sec)} ago · {last.day} {last:%b %H:%M}"
-        if downtime_sec < ALERT_SCHEDULE_SEC[0] and isinstance(self._state, Down):
-            self._state = Up()
-        return None
+        if downtime_sec < ALERT_SCHEDULE_SEC[0]:
+            if isinstance(self._state, Down):
+                self._state = Up()
+            return None
 
-    def _send_alert(self, message: str) -> None:
+        last = self._last_heartbeat
+        message = f"{format_downtime(downtime_sec)} ago · {last.day} {last:%b %H:%M}"
+        is_audible = downtime_sec >= alert_threshold_sec(level)
+        if is_audible:
+            self._state = Down(level + 1)
+        elif message == self._last_message:
+            return None
+        self._last_message = message
+        return Alert(message, silent=not is_audible)
+
+    def _send_alert(self, alert: Alert) -> None:
         if reason := self.muted_reason(self._clock()):
             logger.debug(f"Skipping alert ({reason})")
             return
-        self._notifier.send("🪦 Heartbeat lost 🪦", message)
+        self._notifier.send("🪦 Heartbeat lost 🪦", alert.message, silent=alert.silent)
 
 
 heartbeat_watchdog = Watchdog(PushNotifier(apns.ApnsClient()))

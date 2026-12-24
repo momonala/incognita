@@ -49,7 +49,7 @@ def test_alert_request_matches_the_apns_contract(signing_key):
     server = FakeApns(httpx.Response(200))
     client = ApnsClient(transport=httpx.MockTransport(server), clock=lambda: START)
 
-    client.send_alert(DEVICE_TOKEN, "Heartbeat lost", "1m ago")
+    client.send_alert(DEVICE_TOKEN, "Heartbeat lost", "1m ago", silent=False)
 
     [request] = server.requests
     assert str(request.url) == f"https://api.sandbox.push.apple.com/3/device/{DEVICE_TOKEN}"
@@ -75,6 +75,19 @@ def test_alert_request_matches_the_apns_contract(signing_key):
     assert claims == {"iss": "TEAM123456", "iat": 1_700_000_000}
 
 
+def test_silent_alert_replaces_the_same_notification_without_a_sound(signing_key):
+    server = FakeApns(httpx.Response(200))
+    client = ApnsClient(transport=httpx.MockTransport(server), clock=lambda: START)
+
+    client.send_alert(DEVICE_TOKEN, "Heartbeat lost", "2m ago", silent=True)
+
+    [request] = server.requests
+    assert request.headers["apns-collapse-id"] == "heartbeat"
+    aps = json.loads(request.content)["aps"]
+    assert aps["interruption-level"] == "passive"
+    assert "sound" not in aps
+
+
 def test_provider_token_is_reused_for_20_minutes_and_renewed_within_the_hour(signing_key):
     server = FakeApns(httpx.Response(200))
     now = START
@@ -82,7 +95,7 @@ def test_provider_token_is_reused_for_20_minutes_and_renewed_within_the_hour(sig
 
     for elapsed_minutes in (0, 20, 60):
         now = START + elapsed_minutes * 60
-        client.send_alert(DEVICE_TOKEN, "title", "body")
+        client.send_alert(DEVICE_TOKEN, "title", "body", silent=False)
 
     first, after_20_minutes, after_an_hour = (r.headers["authorization"] for r in server.requests)
     assert after_20_minutes == first
@@ -94,7 +107,7 @@ def test_rejected_push_raises_with_the_reason_from_apple(signing_key):
     client = ApnsClient(transport=httpx.MockTransport(server), clock=lambda: START)
 
     with pytest.raises(ApnsError, match="400.*BadDeviceToken"):
-        client.send_alert(DEVICE_TOKEN, "title", "body")
+        client.send_alert(DEVICE_TOKEN, "title", "body", silent=False)
 
 
 def test_push_token_endpoint_keeps_the_latest_token(token_file):
