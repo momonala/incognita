@@ -85,6 +85,7 @@ def test_silent_alert_replaces_the_same_notification_without_a_sound(signing_key
     assert request.headers["apns-collapse-id"] == "heartbeat"
     aps = json.loads(request.content)["aps"]
     assert aps["interruption-level"] == "passive"
+    assert aps["mutable-content"] == 1
     assert "sound" not in aps
 
 

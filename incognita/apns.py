@@ -46,9 +46,10 @@ class ApnsClient:
     def send_alert(self, device_token: str, title: str, body: str, *, silent: bool) -> None:
         """Show an alert on the phone, replacing the previous one. Raises ApnsError if Apple rejects it.
 
-        A silent alert changes the text without a sound or lighting up the screen.
+        A silent alert changes the text without a sound or lighting up the screen. Trace's notification
+        extension runs on it (`mutable-content`) and makes it visible if the previous one was dismissed.
         """
-        delivery = {"interruption-level": "passive"} if silent else {"sound": "default"}
+        delivery = {"interruption-level": "passive", "mutable-content": 1} if silent else {"sound": "default"}
         payload = {
             "aps": {
                 "alert": {"title": title, "body": body},
